@@ -303,7 +303,9 @@ function fromTS(s){ return s ? new Date(s).getTime() : 0; }
 
 /* Stamp the shop (and, on branch-scoped rows, the active branch) on a row
    before it goes to the cloud. owner_id is still stamped too: the column
-   exists on the legacy tables and the pre-Stage-2 policy still reads it.
+   exists on the legacy tables (it was the pre-Stage-2 migration key).
+   The Stage-2 new tables have no owner_id column, so their mappers strip
+   it with dropCols() — sending it fails the upsert with 400 PGRST204.
    updated_at is set on every upsert so delta sync can tell what changed. */
 function withShop(row, branchScoped){
   const u = authUid();
@@ -336,11 +338,20 @@ function toExpenseRow(e){ return withShop({ id:e.id, name:e.name, category:e.cat
    staff_id / unit_cost / related_movement_id arrived with Stage 4 (04m). */
 function toMovementRow(m){ return withShop({ id:m.id, product_id:m.productId, type:m.type, quantity:m.quantity || 0, previous_stock:(m.previousStock == null ? null : m.previousStock), new_stock:(m.newStock == null ? null : m.newStock), reference:m.reference || null, note:m.note || null, staff_id:(m.staffId || null), unit_cost:(m.unitCost == null ? null : m.unitCost), related_movement_id:(m.relatedMovementId || null), created_at:toISO(m.createdAt) }, true); }
 
-function toSupplierRow(s){ return withShop({ id:s.id, name:s.name, phone:s.phone || null, email:s.email || null, address:s.address || null, notes:s.notes || null, active:(s.active !== false) }, false); }
+function toSupplierRow(s){ return dropCols(withShop({ id:s.id, name:s.name, phone:s.phone || null, email:s.email || null, address:s.address || null, notes:s.notes || null, active:(s.active !== false) }, false), ['owner_id']); }
 
-function toPurchaseOrderRow(po){ return withShop({ id:po.id, po_number:po.poNumber, supplier_id:(po.supplierId || null), status:po.status || 'draft', order_date:toISO(po.orderDate), expected_date:(po.expectedDate || null), received_date:(po.receivedDate ? toISO(po.receivedDate) : null), total:po.total || 0, notes:po.notes || null, created_by:(po.createdBy || null) }, true); }
+function toPurchaseOrderRow(po){ return dropCols(withShop({ id:po.id, po_number:po.poNumber, supplier_id:(po.supplierId || null), status:po.status || 'draft', order_date:toISO(po.orderDate), expected_date:(po.expectedDate || null), received_date:(po.receivedDate ? toISO(po.receivedDate) : null), total:po.total || 0, notes:po.notes || null, created_by:(po.createdBy || null) }, true), ['owner_id']); }
 
-function toPurchaseOrderItemRow(it){ return withShop({ id:it.id, purchase_order_id:it.purchaseOrderId, product_id:it.productId || null, product_name:it.productName, quantity:it.quantity || 0, unit_cost:it.unitCost || 0, received_qty:it.receivedQty || 0, line_total:it.lineTotal || 0 }, false); }
+function toPurchaseOrderItemRow(it){ return dropCols(withShop({ id:it.id, purchase_order_id:it.purchaseOrderId, product_id:it.productId || null, product_name:it.productName, quantity:it.quantity || 0, unit_cost:it.unitCost || 0, received_qty:it.receivedQty || 0, line_total:it.lineTotal || 0 }, false), ['owner_id', 'updated_at']); }
+
+/* Drop keys the target table does not have. withShop() stamps owner_id +
+   updated_at on every row, but the Stage-2 new tables were created
+   without them (suppliers + purchase_orders: no owner_id;
+   purchase_order_items: neither). Sending an unknown column makes
+   PostgREST reject the upsert with 400 PGRST204 and aborts the whole
+   push — this was the 2026-11-29 "Sync failed" (suppliers · 400 ·
+   PGRST204 owner_id), even though jobs 1–5 had already synced. */
+function dropCols(row, keys){ keys.forEach(function(k){ delete row[k]; }); return row; }
 /* The shop's settings live in app_settings now (one row per shop, keyed by
    shop_id — upserted on shop_id, so no id is needed). The legacy `settings`
    table is frozen: the app never writes it again. No next_order_seq here —
