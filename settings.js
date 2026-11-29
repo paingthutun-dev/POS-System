@@ -528,7 +528,18 @@ function suspendStaff(m){
     if(member) member.active = false;
     m.active = false; /* the RPC deactivates the linked staff row too */
     save(); renderSettingsForm(); toast(t('staff.suspended'));
-  }).catch(function(e){ toast(rpcErrorMessage(e) || t('login.failed')); });
+  }).catch(function(e){
+    /* The directory cache can disagree with the server (a membership
+       changed elsewhere since login): the RPC refuses with "member
+       not found or already suspended". Refresh the list so it shows
+       the server's truth instead of the stale state. */
+    const msg = rpcErrorMessage(e) || '';
+    if(msg.indexOf('member not found') >= 0 || msg.indexOf('already suspended') >= 0){
+      refreshShopDirectory().then(function(){ renderSettingsForm(); });
+      toast(t('staff.alreadySuspended')); return;
+    }
+    toast(msg || t('login.failed'));
+  });
 }
 
 function reactivateStaff(m){
@@ -539,7 +550,17 @@ function reactivateStaff(m){
     if(member) member.active = true;
     m.active = true;
     save(); renderSettingsForm(); toast(t('staff.reactivated'));
-  }).catch(function(e){ toast(rpcErrorMessage(e) || t('login.failed')); });
+  }).catch(function(e){
+    /* Same staleness as suspendStaff: the server says the member is
+       not suspended (already active, or the row is gone). Refresh
+       the list so it shows the server's truth. */
+    const msg = rpcErrorMessage(e) || '';
+    if(msg.indexOf('member not found') >= 0 || msg.indexOf('not suspended') >= 0){
+      refreshShopDirectory().then(function(){ renderSettingsForm(); });
+      toast(t('staff.alreadyActive')); return;
+    }
+    toast(msg || t('login.failed'));
+  });
 }
 
 function openStaffForm(){
