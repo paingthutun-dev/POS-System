@@ -360,6 +360,8 @@ function renderSettingsForm(){
   document.getElementById('setVersion').textContent = APP_VERSION;
   const updBtn = document.getElementById('checkUpdateBtn');
   if(updBtn) updBtn.onclick = checkForUpdate;
+  const syncBtn = document.getElementById('syncNowBtn');
+  if(syncBtn) syncBtn.onclick = manualSync;
   document.querySelectorAll('#setLangToggle button').forEach(function(b){ b.classList.toggle('active', b.dataset.lang === s.lang); });
   document.querySelectorAll('#setThemeToggle button').forEach(function(b){ b.classList.toggle('active', b.dataset.theme === currentTheme()); });
   document.getElementById('staffList').innerHTML = DB.staff.map(function(m){
@@ -598,7 +600,7 @@ function checkForUpdate(){
       setTimeout(function(){
         if(found) location.reload();
         else done(t('settings.updateLatest'));
-      }, 3000);
+      }, 8000);
     }).catch(function(){ done(t('settings.updateCheckFailed')); });
   }).catch(function(){ done(t('settings.updateCheckFailed')); });
 }

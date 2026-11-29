@@ -185,6 +185,68 @@ function initialSync(){
     retryPendingPhotos();
   });
 }
+
+/* Manual "Sync now" (Settings → Cloud sync, 1.0.14): retry the sync on
+   demand instead of waiting for the next change. Order matters — PUSH
+   local changes first, then PULL. If the push fails, the pull is skipped:
+   pulling would replace local data with the cloud and discard unsynced
+   local edits (audit C-1). A stale token is refreshed first; if the
+   refresh fails the session is dead and the user must sign in again. */
+let manualSyncing = false;
+function manualSync(){
+  if(manualSyncing) return;
+  if(!authSession){ toast(t('login.pwSessionExpired')); return; }
+  manualSyncing = true;
+  const btn = document.getElementById('syncNowBtn');
+  if(btn) btn.disabled = true;
+  setSyncStatus('syncing');
+  const done = function(){
+    manualSyncing = false;
+    if(btn) btn.disabled = false;
+  };
+  const go = function(){
+    pushCloud().then(function(ok){
+      if(!ok){ setSyncStatus('fail'); done(); return; }
+      pushPending = false;
+      return pullCloud().then(function(cloud){
+        if(cloudHasRows(cloud)){
+          DB = cloudToLocal(cloud);
+          persistLocal();
+          saveOwner(authUid());
+          saveLocalShopId(activeShopId);
+        }
+        cloudReady = true;
+        setSyncStatus('ok');
+        applyLang();
+        retryPendingPhotos();
+        done();
+      }).catch(function(){
+        /* Push went through, so local data is safe on the cloud; only
+           the pull failed — it retries on the next change. */
+        cloudReady = true;
+        setSyncStatus('fail');
+        done();
+      });
+    }).catch(function(){ setSyncStatus('fail'); done(); });
+  };
+  if(!authValid(authSession)){
+    authRefresh().then(function(s){
+      if(!s){
+        /* Session dead: mirror handleAuthError(401) — back to login. */
+        activeShopId = null; activeBranchId = null; membershipResolvePromise = null;
+        clearMembership();
+        showLoginScreen();
+        showLoginExpired();
+        setSyncStatus('offline');
+        done();
+        return;
+      }
+      go();
+    });
+  } else {
+    go();
+  }
+}
 /* Wipe this shop's cloud data through the audited wipe_shop_data() RPC
    (owner/admin only, keeps the shop shell + audit log) — the old
    client-side DELETE-every-table wipe is gone. The RPC does NOT delete
