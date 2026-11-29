@@ -86,6 +86,9 @@ function mapRefundError(e, ctx){
     case 'INVALID_ITEM': return t('refunds.noItems');
     case 'ORDER_NOT_FOUND': return t('refunds.orderGone');
     case 'REFUND_NOT_FOUND': return t('refunds.refundGone');
+    case 'REFUND_MATH': return t('refunds.mathError');
+    case 'ORDER_ITEMS_MISSING': return t('refunds.orderNoItems');
+    case 'IDEMPOTENCY_KEY_REQUIRED': return t('refunds.tryAgain');
     default: return mapRpcError(e);
   }
 }
