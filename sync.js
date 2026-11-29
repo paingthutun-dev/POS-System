@@ -121,11 +121,35 @@ function pushCloud(){
             job.rows.forEach(function(r){ if(pushed[job.mark].indexOf(r.id) < 0) pushed[job.mark].push(r.id); });
             savePushed(pushed);
           }
-        });
+        }).catch(function(err){ saveLastSyncError(job.table, err); throw err; });
       });
     });
-    return chain.then(function(){ setSyncStatus('ok'); saveOwner(authUid()); return true; }).catch(function(){ setSyncStatus('fail'); return false; });
+    return chain.then(function(){ clearLastSyncError(); setSyncStatus('ok'); saveOwner(authUid()); return true; }).catch(function(){ setSyncStatus('fail'); return false; });
   });
+}
+
+/* Last sync error, for diagnosis (1.0.15): the failing table + the HTTP
+   status + the server's own message, so a "Sync failed" can be named
+   instead of guessed. Stored locally only; shown under the status line
+   in Settings → Cloud sync while the status is failed. */
+function saveLastSyncError(table, err){
+  try{
+    var msg = String((err && err.message) || err || '');
+    var m = msg.match(/sb (\d{3})/);
+    localStorage.setItem('posHtmlLastSyncError.v1', JSON.stringify({ table: table, status: (m ? m[1] : ''), detail: msg.replace(/^sb \d{3}\s*/, '').slice(0, 200), at: new Date().toISOString() }));
+  }catch(e){}
+  updateSyncErrorDetail();
+}
+function clearLastSyncError(){ try{ localStorage.removeItem('posHtmlLastSyncError.v1'); }catch(e){} updateSyncErrorDetail(); }
+function loadLastSyncError(){ try{ var raw = localStorage.getItem('posHtmlLastSyncError.v1'); return raw ? JSON.parse(raw) : null; }catch(e){ return null; } }
+function updateSyncErrorDetail(){
+  var el = document.getElementById('syncErrorDetail');
+  if(!el) return;
+  var err = loadLastSyncError();
+  if(err && syncState === 'fail'){
+    el.hidden = false;
+    el.textContent = err.table + (err.status ? ' · ' + err.status : '') + (err.detail ? ' · ' + err.detail : '');
+  } else el.hidden = true;
 }
 
 function schedulePush(){
@@ -151,6 +175,7 @@ function setSyncStatus(state){
   else if(state === 'ok') el.textContent = t('sync.synced', {time: syncTime()});
   else if(state === 'offline') el.textContent = t('sync.offline');
   else el.textContent = t('sync.failed');
+  updateSyncErrorDetail();
 }
 
 function initialSync(){

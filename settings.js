@@ -362,6 +362,7 @@ function renderSettingsForm(){
   if(updBtn) updBtn.onclick = checkForUpdate;
   const syncBtn = document.getElementById('syncNowBtn');
   if(syncBtn) syncBtn.onclick = manualSync;
+  updateSyncErrorDetail();
   document.querySelectorAll('#setLangToggle button').forEach(function(b){ b.classList.toggle('active', b.dataset.lang === s.lang); });
   document.querySelectorAll('#setThemeToggle button').forEach(function(b){ b.classList.toggle('active', b.dataset.theme === currentTheme()); });
   document.getElementById('staffList').innerHTML = DB.staff.map(function(m){

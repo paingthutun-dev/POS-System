@@ -165,7 +165,9 @@ function sbUpsert(table, rows, conflict){
   }).then(function(r){
     if(r.status === 401){ handleAuthError(401); throw new Error('sb 401'); }
     if(r.status === 403){ handleAuthError(403); throw new Error('sb 403'); }
-    if(!r.ok) throw new Error('sb ' + r.status);
+    /* 1.0.15: keep the server's message in the error — the table + status
+       alone cannot name the cause (e.g. WHICH check constraint failed). */
+    if(!r.ok) return r.text().then(function(t){ throw new Error('sb ' + r.status + ' ' + (t || '').slice(0, 200)); });
   });
 }
 /* The `photo` column on products holds the public Storage URL of the photo
@@ -192,7 +194,7 @@ function sbUpsertProducts(rows){
   if(!PHOTO_SUPPORTED) return send(stripPhoto(rows)).then(function(r){
     if(r.status === 401){ handleAuthError(401); throw new Error('sb 401'); }
     if(r.status === 403){ handleAuthError(403); throw new Error('sb 403'); }
-    if(!r.ok) throw new Error('sb ' + r.status);
+    if(!r.ok) return r.text().then(function(t){ throw new Error('sb ' + r.status + ' ' + (t || '').slice(0, 200)); });
   });
   return send(rows).then(function(r){
     if(r.ok) return;
@@ -201,9 +203,9 @@ function sbUpsertProducts(rows){
     return r.text().then(function(txt){
       if(r.status === 400 && txt && txt.indexOf('photo') >= 0){
         PHOTO_SUPPORTED = false;
-        return send(stripPhoto(rows)).then(function(r2){ if(!r2.ok) throw new Error('sb ' + r2.status); });
+        return send(stripPhoto(rows)).then(function(r2){ if(!r2.ok) return r2.text().then(function(t2){ throw new Error('sb ' + r2.status + ' ' + (t2 || '').slice(0, 200)); }); });
       }
-      throw new Error('sb ' + r.status);
+      throw new Error('sb ' + r.status + ' ' + (txt || '').slice(0, 200));
     });
   });
 }
