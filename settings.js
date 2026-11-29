@@ -428,8 +428,11 @@ function branchNameForStaff(m){
 
 /* Link a login account to a staff row: resolve the email to an Auth uid,
    PATCH the staff row, then INSERT the membership (role + branch from the
-   staff row). Both calls are owner/admin-gated by RLS; the RPC's error
-   message is shown, not a generic failure. */
+   staff row) — unless the person already has a membership, in which case
+   the row is already linked and the INSERT is skipped (a second INSERT
+   fails with 409 shop_members_shop_user_unique). Both calls are
+   owner/admin-gated by RLS; the RPC's error message is shown, not a
+   generic failure. */
 function openLinkStaffForm(staffId){
   if(deny('staff_manage')) return;
   const m = DB.staff.find(function(x){ return x.id === staffId; });
@@ -462,14 +465,34 @@ function linkStaffAccount(m, email){
       if(r.status === 401){ handleAuthError(401); throw new Error('staff link 401'); }
       if(r.status === 403){ handleAuthError(403); throw new Error('staff link 403'); }
       if(!r.ok) throw new Error('staff link ' + r.status);
+      /* The PATCH already linked the row on the server: remember it
+         locally NOW. The old code only set m.authUid after the
+         membership INSERT succeeded — so when the INSERT failed, the
+         next push sent auth_uid: null and undid the PATCH, and the
+         row could never show linked. */
+      m.authUid = uid; save();
+      /* This person may already have a membership in this shop (e.g.
+         linked by signing in and claiming, or by an earlier attempt
+         whose INSERT failed after the PATCH). Inserting a second row
+         fails with 409 shop_members_shop_user_unique — the link is
+         already complete, so skip it. */
+      if(shopMembersCache.some(function(x){ return x.user_id === uid; })){
+        renderSettingsForm(); toast(t('staff.linked')); return null;
+      }
       return fetch(SB_URL + '/rest/v1/shop_members', {
         method: 'POST',
         headers: Object.assign(sbHeaders(true), { 'Prefer': 'return=minimal' }),
         body: JSON.stringify({ shop_id: activeShopId, user_id: uid, role: String(m.role || 'Cashier').toLowerCase(), branch_id: branchId })
       });
     }).then(function(r){
-      if(!r.ok) return r.text().then(function(txt){ throw new Error('shop_members ' + r.status + ' ' + (txt || '')); });
-      m.authUid = uid;
+      if(!r) return; /* already a member — linked above */
+      if(!r.ok) return r.text().then(function(txt){
+        /* 409 with a stale directory cache means the same thing as
+           the check above: the membership already exists. The row is
+           linked; do not surface the raw Postgres error. */
+        if(r.status === 409){ renderSettingsForm(); toast(t('staff.linked')); return; }
+        throw new Error('shop_members ' + r.status + ' ' + (txt || ''));
+      });
       shopMembersCache.push({ user_id: uid, role: String(m.role || 'Cashier').toLowerCase(), branch_id: branchId, active: true });
       save(); renderSettingsForm(); toast(t('staff.linked'));
     });
