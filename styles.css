@@ -54,6 +54,9 @@ small{color:var(--dim)}
   padding:0 14px;font-weight:700;font-size:13px;display:inline-flex;align-items:center;justify-content:center;gap:7px}
 .btn.primary{background:var(--grad);color:#fff;border-color:transparent;box-shadow:0 6px 16px rgba(109,40,217,.28)}
 .btn.primary:hover{background:linear-gradient(135deg,#6d28d9,#5b21b6);color:#fff}
+/* Active tab button (Inventory sub-tabs + Orders | Refunds toggle) — the
+   same purple as the category/payment active states. */
+.btn.active{background:var(--grad);color:#fff;border-color:transparent;box-shadow:0 4px 12px rgba(109,40,217,.25)}
 .btn.danger{background:var(--danger);color:#fff;border-color:transparent}
 .btn.ghost{border:0;background:transparent;color:var(--accent-strong)}
 .btn.block{width:100%}
@@ -293,6 +296,11 @@ body.logged-out .scan-wrap{display:none!important}
 .pending-banner strong{display:block;font-size:15px;margin-bottom:2px}
 .pending-banner p{margin:0;font-size:13px;line-height:1.45}
 html.dark .pending-banner{background:#451a03;color:#fcd34d;border-color:#92400e}
+/* Stage 5a refunds: the VOID stamp on a voided sale receipt, and the
+   refund history block under a sale receipt. */
+.void-mark{text-align:center;color:var(--danger);font-weight:800;font-size:15px;letter-spacing:.08em;text-transform:uppercase;border:2px solid var(--danger);border-radius:8px;padding:6px;margin:10px 0}
+.refund-block{border-top:1px dashed var(--border);margin-top:12px;padding-top:10px}
+.refund-block-title{font-size:11px;font-weight:800;letter-spacing:.06em;text-transform:uppercase;color:var(--dim);margin-bottom:6px}
 
 /* ---------- receipt ---------- */
 .receipt-paper{width:min(360px,100%);margin:auto;background:#fff;color:#111;padding:24px 22px;font-size:11px;line-height:1.5}

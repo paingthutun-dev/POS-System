@@ -278,8 +278,11 @@ function onRestoreFilePicked(e){
 function renderCustomers(){
   const list = DB.customers.slice().sort(function(a,b){ return a.name.localeCompare(b.name); });
   document.getElementById('customerList').innerHTML = list.map(function(c){
-    const orders = DB.orders.filter(function(o){ return o.customerId === c.id && o.status === 'Completed'; });
-    const total = orders.reduce(function(s,o){ return s + o.total; }, 0);
+    /* Net lifetime total (Stage 5a): a partially refunded order counts at
+       total − refundedTotal; a fully refunded or voided one at 0. The
+       order count still counts every order the customer made. */
+    const orders = DB.orders.filter(function(o){ return o.customerId === c.id && (o.status === 'Completed' || o.status === 'PartiallyRefunded' || o.status === 'Refunded'); });
+    const total = orders.reduce(function(s,o){ return s + netOrderTotal(o); }, 0);
     return '<div class="list-row"><div class="avatar">' + esc(c.name.trim().charAt(0).toUpperCase()) + '</div>' +
       '<div class="grow"><strong>' + esc(c.name) + '</strong><small>' + esc(c.phone || t('common.noPhone')) + (c.address ? ' · ' + esc(c.address) : '') + '</small></div>' +
       '<div class="amt">' + money(total) + '<small style="display:block;color:var(--dim);font-weight:400">' + t('customers.orders') + ': ' + orders.length + '</small></div>' +

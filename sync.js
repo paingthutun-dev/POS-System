@@ -84,14 +84,19 @@ function pushCloud(){
        this, the chain would fail at the first forbidden table
        (app_settings for a cashier) and the cashier's expenses would never
        sync. SERVER-OWNED tables are NEVER pushed: orders, order_items,
-       payments, inventory_movements and stock_balances are written by the
-       server RPCs only (complete_sale, record_stock_movement, …) — pushing
-       them would be rejected by RLS (orders are INSERT-by-owner only for a
-       refund/void path that does not exist yet; inventory_movements is
-       INSERT-only; stock_balances is INSERT-zero-only since Stage 4 04n)
-       and would raise an error for a fully valid sale. Sales reach the
-       server through the complete_sale() RPC in sales.js; stock changes
-       through the inventory RPCs in inventory.js. Insert-only tables send
+       payments, inventory_movements, refunds, refund_items and
+       stock_balances are written by the server RPCs only (complete_sale,
+       record_stock_movement, create_refund, …) — pushing them would be
+       rejected by RLS (orders are INSERT-by-owner only for a refund/void
+       path that does not exist yet; inventory_movements is INSERT-only;
+       stock_balances is INSERT-zero-only since Stage 4 04n) and would raise
+       an error for a fully valid sale. Refunds are also never pushed: they
+       are created only through the refund RPCs in refunds.js (a manager+
+       INSERT policy exists, but the app does not use it — the RPC is the
+       only writer, so status, totals and restock can never diverge from
+       the server). Sales reach the server through the complete_sale()
+       RPC in sales.js; stock changes through the inventory RPCs in
+       inventory.js. Insert-only tables send
        new rows only (see the watermark above); the rest send everything,
        as before. */
     const pushed = loadPushed();

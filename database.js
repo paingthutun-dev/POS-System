@@ -26,17 +26,17 @@ function seedData(){
     {id:'s3', name:'Mina R.', role:'Cashier', email:'mina@northstar.demo', active:true}
   ];
   const orders = [
-    {id:'o1', orderNumber:'NS-2601001', customerId:'c1', cashier:'Mina R.', subtotal:1788, discount:0, tax:125.16, total:1913.16, paymentMethod:'QR Payment', amountReceived:1913.16, changeAmount:0, status:'Completed', createdAt:atDay(0,10,30),
+    {id:'o1', orderNumber:'NS-2601001', customerId:'c1', cashier:'Mina R.', subtotal:1788, discount:0, tax:125.16, total:1913.16, paymentMethod:'QR Payment', amountReceived:1913.16, changeAmount:0, status:'Completed', refundedTotal:0, createdAt:atDay(0,10,30),
      items:[{productId:'p2', productName:'GaN Fast Charger 30W', sku:'CH-GAN-30', quantity:1, unitPrice:690, discount:0, lineTotal:690},
             {productId:'p3', productName:'AirBeat TWS Earbuds', sku:'EP-AB-TWS', quantity:1, unitPrice:1098, discount:0, lineTotal:1098}]},
-    {id:'o2', orderNumber:'NS-2601002', customerId:'c4', cashier:'Mina R.', subtotal:1249, discount:100, tax:80.43, total:1229.43, paymentMethod:'Cash', amountReceived:1500, changeAmount:270.57, status:'Completed', createdAt:atDay(0,11,45),
+    {id:'o2', orderNumber:'NS-2601002', customerId:'c4', cashier:'Mina R.', subtotal:1249, discount:100, tax:80.43, total:1229.43, paymentMethod:'Cash', amountReceived:1500, changeAmount:270.57, status:'Completed', refundedTotal:0, createdAt:atDay(0,11,45),
      items:[{productId:'p5', productName:'Braided USB-C Cable 1m', sku:'CB-USBC-1M', quantity:2, unitPrice:249, discount:0, lineTotal:498},
             {productId:'p8', productName:'Fold Phone Stand', sku:'AC-ST-FLD', quantity:1, unitPrice:390, discount:0, lineTotal:390},
             {productId:'p6', productName:'Shield Case — White', sku:'CS-SH-WHT', quantity:1, unitPrice:361, discount:0, lineTotal:361}]},
-    {id:'o3', orderNumber:'NS-2601003', customerId:'c2', cashier:'Kiet W.', subtotal:15880, discount:500, tax:1076.60, total:16456.60, paymentMethod:'Card', amountReceived:16456.60, changeAmount:0, status:'Completed', createdAt:atDay(1,15,20),
+    {id:'o3', orderNumber:'NS-2601003', customerId:'c2', cashier:'Kiet W.', subtotal:15880, discount:500, tax:1076.60, total:16456.60, paymentMethod:'Card', amountReceived:16456.60, changeAmount:0, status:'Completed', refundedTotal:0, createdAt:atDay(1,15,20),
      items:[{productId:'p1', productName:'Nova X1 128GB', sku:'PH-NX1-128', quantity:1, unitPrice:14900, discount:0, lineTotal:14900},
             {productId:'p4', productName:'PowerGo 10K', sku:'PB-PG-10K', quantity:1, unitPrice:980, discount:0, lineTotal:980}]},
-    {id:'o4', orderNumber:'NS-2601004', customerId:'c3', cashier:'Mina R.', subtotal:1280, discount:0, tax:89.60, total:1369.60, paymentMethod:'Bank Transfer', amountReceived:1369.60, changeAmount:0, status:'Completed', createdAt:atDay(2,13,10),
+    {id:'o4', orderNumber:'NS-2601004', customerId:'c3', cashier:'Mina R.', subtotal:1280, discount:0, tax:89.60, total:1369.60, paymentMethod:'Bank Transfer', amountReceived:1369.60, changeAmount:0, status:'Completed', refundedTotal:0, createdAt:atDay(2,13,10),
      items:[{productId:'p3', productName:'AirBeat TWS Earbuds', sku:'EP-AB-TWS', quantity:1, unitPrice:1090, discount:100, lineTotal:990},
             {productId:'p7', productName:'Clear Glass Protector', sku:'SP-GL-CLR', quantity:1, unitPrice:290, discount:0, lineTotal:290}]}
   ];
@@ -55,7 +55,7 @@ function seedData(){
   ];
   return {
     settings: { storeName:'Mercury Mobile Accessories', address:'Central Bangkok', phone:'02-555-0188', currency:'THB', lang:'my', taxRate:7, receiptSize:'80mm', invoicePrefix:'' },
-    products: products, customers: customers, staff: staff, orders: orders, expenses: expenses, movements: movements,
+    products: products, customers: customers, staff: staff, orders: orders, expenses: expenses, movements: movements, refunds: [], refundItems: [],
     suppliers: [], purchaseOrders: [], purchaseOrderItems: [],
     nextOrderSeq: 5
   };
@@ -69,6 +69,8 @@ function ensureCollections(db){
   if(!Array.isArray(db.suppliers)) db.suppliers = [];
   if(!Array.isArray(db.purchaseOrders)) db.purchaseOrders = [];
   if(!Array.isArray(db.purchaseOrderItems)) db.purchaseOrderItems = [];
+  if(!Array.isArray(db.refunds)) db.refunds = [];
+  if(!Array.isArray(db.refundItems)) db.refundItems = [];
   if(!Array.isArray(db.movements)) db.movements = [];
   if(db.settings && typeof db.settings.invoicePrefix !== 'string') db.settings.invoicePrefix = '';
   return db;
@@ -104,7 +106,10 @@ const SB_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJ
 /* Tables the pull fetches (server-owned tables are READ here — the app
    never writes them; see sync.js pushCloud). 'movements' is gone: the
    table was renamed to inventory_movements in Stage 4 (04o). */
-const SB_TABLES = ['products','customers','staff','orders','expenses','inventory_movements','suppliers','purchase_orders','purchase_order_items','app_settings'];
+/* Refunds are server-owned like orders and inventory_movements (Stage 5a):
+   the app pulls them for display and never writes them — refunds are
+   created only through the RPCs in refunds.js. */
+const SB_TABLES = ['products','customers','staff','orders','expenses','inventory_movements','refunds','refund_items','suppliers','purchase_orders','purchase_order_items','app_settings'];
 
 function sbHeaders(json){
   const h = { 'apikey': SB_KEY, 'Authorization': 'Bearer ' + (authSession ? authSession.access_token : SB_KEY) };
@@ -349,7 +354,11 @@ function fromCustomerRow(r){ return { id:r.id, name:r.name, phone:r.phone || '',
 
 function fromStaffRow(r){ return { id:r.id, name:r.name, role:r.role, email:r.email || '', active:(r.active !== false), authUid:r.auth_uid || '', branchId:r.branch_id || null }; }
 
-function fromOrderRow(r){ return { id:r.id, orderNumber:r.order_number, customerId:r.customer_id || '', cashier:r.cashier || '', staffId:r.staff_id || null, subtotal:Number(r.subtotal) || 0, discount:Number(r.discount) || 0, tax:Number(r.tax) || 0, total:Number(r.total) || 0, paymentMethod:r.payment_method || '', amountReceived:Number(r.amount_received) || 0, changeAmount:Number(r.change_amount) || 0, status:r.status || 'Completed', items:r.items || [], createdAt:fromTS(r.created_at) }; }
+function fromOrderRow(r){ return { id:r.id, orderNumber:r.order_number, customerId:r.customer_id || '', cashier:r.cashier || '', staffId:r.staff_id || null, subtotal:Number(r.subtotal) || 0, discount:Number(r.discount) || 0, tax:Number(r.tax) || 0, total:Number(r.total) || 0, refundedTotal:Number(r.refunded_total) || 0, paymentMethod:r.payment_method || '', amountReceived:Number(r.amount_received) || 0, changeAmount:Number(r.change_amount) || 0, status:r.status || 'Completed', items:r.items || [], createdAt:fromTS(r.created_at) }; }
+
+function fromRefundRow(r){ return { id:r.id, shopId:r.shop_id || '', kind:r.kind || 'refund', status:r.status || 'pending', refundNumber:r.refund_number || '', orderId:r.order_id || '', subtotal:Number(r.subtotal) || 0, discount:Number(r.discount) || 0, tax:Number(r.tax) || 0, total:Number(r.total) || 0, refundMethod:r.refund_method || '', reason:r.reason || '', note:r.note || '', restock:(r.restock !== false), requestedBy:r.requested_by || null, approvedBy:r.approved_by || null, approvedAt:(r.approved_at ? fromTS(r.approved_at) : null), rejectedReason:r.rejected_reason || '', createdAt:fromTS(r.created_at) }; }
+
+function fromRefundItemRow(r){ return { id:r.id, refundId:r.refund_id || '', orderItemId:r.order_item_id || '', productId:r.product_id || null, productName:r.product_name || '', quantity:Number(r.quantity) || 0, unitPrice:Number(r.unit_price) || 0, lineTotal:Number(r.line_total) || 0 }; }
 
 function fromExpenseRow(r){ return { id:r.id, name:r.name, category:r.category, amount:Number(r.amount) || 0, paymentMethod:r.payment_method || '', note:r.note || '', date:fromTS(r.date) }; }
 
@@ -394,6 +403,8 @@ function cloudToLocal(cloud){
     suppliers: (cloud.suppliers || []).map(fromSupplierRow),
     purchaseOrders: (cloud.purchase_orders || []).map(fromPurchaseOrderRow),
     purchaseOrderItems: (cloud.purchase_order_items || []).map(fromPurchaseOrderItemRow),
+    refunds: (cloud.refunds || []).map(fromRefundRow),
+    refundItems: (cloud.refund_items || []).map(fromRefundItemRow),
     nextOrderSeq: (typeof DB.nextOrderSeq === 'number' ? DB.nextOrderSeq : 5)
   };
 }

@@ -374,7 +374,7 @@ function applyServerOrder(summary, cashier, payMethod){
   });
   const order = {
     id: summary.order_id, orderNumber: summary.order_number, customerId: summary.customer_id || 'c4', cashier: cashier, staffId: (mem && mem.staffId) || null,
-    subtotal: Number(summary.subtotal) || 0, discount: Number(summary.discount) || 0, tax: Number(summary.tax) || 0, total: Number(summary.total) || 0,
+    subtotal: Number(summary.subtotal) || 0, discount: Number(summary.discount) || 0, tax: Number(summary.tax) || 0, total: Number(summary.total) || 0, refundedTotal: 0,
     paymentMethod: summary.payment_method || payMethod, amountReceived: Number(summary.amount_received) || 0, changeAmount: Number(summary.change_amount) || 0,
     status: summary.status || 'Completed', createdAt: (summary.created_at ? Date.parse(summary.created_at) : Date.now()), items: items
   };
@@ -420,7 +420,7 @@ function holdSaleOffline(payMethod, customerId, discount, r, cashier, checkoutKe
     id: uid('o'), orderNumber: orderNum, customerId: customerId || 'c4', cashier: cashier, staffId: (mem && mem.staffId) || null,
     subtotal: tot.subtotal, discount: discount, tax: r.tax, total: r.total,
     paymentMethod: payMethod, amountReceived: r.received, changeAmount: round2(Math.max(0, r.received - r.total)),
-    status: 'Pending', createdAt: Date.now(), items: items
+    status: 'Pending', refundedTotal: 0, createdAt: Date.now(), items: items
   };
   DB.orders.unshift(order);
   cart.forEach(function(l){
@@ -455,6 +455,7 @@ function receiptHtml(order){
     '<span>' + esc(t('receipt.date')) + ': ' + fmtDate(order.createdAt) + '</span>' +
     '<span>' + esc(t('receipt.cashier')) + ': ' + esc(order.cashier) + '</span>' +
     '<span>' + esc(t('receipt.customer')) + ': ' + esc(cust ? cust.name : t('common.walkIn')) + '</span></div>' +
+    (order.status === 'Voided' ? '<div class="void-mark">' + esc(t('orders.voided')) + (orderVoidNumber(order.id) ? ' · ' + esc(orderVoidNumber(order.id)) : '') + '</div>' : '') +
     lines +
     '<div class="receipt-summary">' +
     '<div class="receipt-line"><span>' + esc(t('receipt.subtotal')) + '</span><span>' + money(order.subtotal) + '</span></div>' +
@@ -479,7 +480,8 @@ function showReceipt(orderId, justCompleted){
       (pending ? '<div class="pending-banner"><strong>' + esc(t('checkout.pendingSale')) + '</strong><p>' + esc(t('checkout.pendingNotice')) + '</p></div>' : '')
       : '<header><h2>' + esc(t('receipt.title')) + ' · ' + esc(order.orderNumber) + '</h2><button class="btn icon-btn" type="button" data-close>✕</button></header>') +
     '<div id="receiptView">' + receiptHtml(order) + '</div>' +
-    '<div class="receipt-actions"><button class="btn" type="button" id="rcPrint">🖨 ' + esc(t('receipt.print')) + '</button>' +
+    receiptRefundBlock(order) +
+    '<div class="receipt-actions">' + receiptRefundButtons(order) + '<button class="btn" type="button" id="rcPrint">🖨 ' + esc(t('receipt.print')) + '</button>' +
     '<button class="btn" type="button" id="rcDrawer">💵 ' + esc(t('drawer.open')) + '</button>' +
     '<button class="btn" type="button" data-close>' + esc(t('common.close')) + '</button>' +
     '<button class="btn primary" type="button" id="rcNew">' + esc(t('receipt.newSale')) + '</button></div>'
@@ -492,6 +494,7 @@ function showReceipt(orderId, justCompleted){
   document.getElementById('rcNew').addEventListener('click', function(){
     closeModal(); showView('pos');
   });
+  bindReceiptRefundButtons(order);
 }
 
 /* ================= modal helpers ================= */

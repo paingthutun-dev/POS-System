@@ -94,7 +94,7 @@
     </div>
     <div class="metric-strip">
       <div class="metric"><span data-t="dashboard.todaySales">Today's sales</span><strong id="mToday">—</strong><small id="mTodayOrders">—</small></div>
-      <div class="metric"><span data-t="dashboard.monthSales">This month's sales</span><strong id="mMonth">—</strong><small id="mMonthOrders">—</small></div>
+      <div class="metric"><span data-t="dashboard.monthSales">This month's sales</span><strong id="mMonth">—</strong><small id="mMonthOrders">—</small><small style="display:block"><span data-t="refunds.refundsMonth">Refunds this month</span>: <span id="mMonthRefunds">—</span></small></div>
       <div class="metric"><span data-t="dashboard.expenses">Expenses (this month)</span><strong id="mExp">—</strong><small id="mExpCount">—</small></div>
       <div class="metric"><span data-t="dashboard.netProfit">Net profit (this month)</span><strong id="mNet">—</strong><small data-t="dashboard.netDetail">Sales minus cost &amp; expenses</small></div>
     </div>
@@ -235,18 +235,45 @@
       <div><p class="eyebrow" data-t="orders.eyebrow">Sales ledger</p><h1 data-t="orders.title">Orders</h1><p id="ordersDetail">—</p></div>
       <div class="head-actions"><input type="month" id="exportMonth" style="width:auto;min-width:165px" aria-label="Month"><button class="btn" type="button" id="exportExcelBtn">📊 <span data-t="orders.exportExcel">Export Excel</span></button></div>
     </div>
-    <div class="panel">
+    <div id="pendingApprovals"></div>
+    <div class="order-tabs" role="tablist" style="display:flex;gap:6px;margin-bottom:14px">
+      <button type="button" data-ordertab="orders" class="btn active" role="tab" data-t="orders.title">Orders</button>
+      <button type="button" data-ordertab="refunds" class="btn" role="tab" data-t="refunds.title">Refunds</button>
+    </div>
+    <div id="ordersPanel" class="panel">
       <div class="row wrap" style="margin-bottom:14px">
         <div class="searchbar" style="flex:1;min-width:200px"><span aria-hidden="true">🔍</span><input type="search" id="orderSearch" data-tp="orders.search" placeholder="Order, customer or payment"></div>
         <select id="orderStatusFilter" style="width:auto;min-width:150px">
           <option value="all" data-t="orders.all">All statuses</option>
           <option value="Completed" data-t="orders.completed">Completed</option>
+          <option value="PartiallyRefunded" data-t="orders.partiallyRefunded">Partially refunded</option>
           <option value="Pending" data-t="orders.pending">Pending</option>
           <option value="Refunded" data-t="orders.refunded">Refunded</option>
+          <option value="Voided" data-t="orders.voided">Voided</option>
           <option value="Cancelled" data-t="orders.cancelled">Cancelled</option>
         </select>
       </div>
       <div id="orderList"></div>
+    </div>
+    <div id="refundsPanel" class="panel hidden">
+      <div class="row wrap" style="margin-bottom:14px">
+        <div class="field"><span data-t="common.date">Date</span><input type="date" id="refundDateFilter"></div>
+        <div class="field"><span data-t="refunds.method">Method</span><select id="refundMethodFilter" style="width:auto;min-width:150px">
+          <option value="all" data-t="common.all">All</option>
+          <option value="Cash" data-t="payment.cash">Cash</option>
+          <option value="Bank Transfer" data-t="payment.bank">Bank Transfer</option>
+          <option value="QR Payment" data-t="payment.qr">QR Payment</option>
+          <option value="Card" data-t="payment.card">Card</option>
+          <option value="Other" data-t="payment.other">Other</option>
+        </select></div>
+        <div class="field"><span data-t="inventory.poStatus">Status</span><select id="refundStatusFilter" style="width:auto;min-width:150px">
+          <option value="all" data-t="orders.all">All statuses</option>
+          <option value="pending" data-t="refunds.pending">Pending</option>
+          <option value="approved" data-t="refunds.approved">Approved</option>
+          <option value="rejected" data-t="refunds.rejected">Rejected</option>
+        </select></div>
+      </div>
+      <div id="refundList"></div>
     </div>
   </section>
 
@@ -418,6 +445,7 @@
 <script src="auth.js"></script>
 <script src="sync.js"></script>
 <script src="sales.js"></script>
+<script src="refunds.js"></script>
 <script src="inventory.js"></script>
 <script src="reports.js"></script>
 <script src="settings.js"></script>

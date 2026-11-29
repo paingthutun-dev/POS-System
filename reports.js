@@ -138,20 +138,27 @@ function buildSalesXlsx(monthVal){
   const y = parseInt(parts[0], 10), m = parseInt(parts[1], 10);
   if(!y || !m || m < 1 || m > 12) return null;
   const orders = DB.orders.filter(function(o){
-    if(o.status !== 'Completed') return false;
+    /* Net rule (Stage 5a): a PartiallyRefunded order still counts — at
+       total − refundedTotal. A fully Refunded order is left out entirely
+       (it produced no sale; its refund lives in the Refunds tab, not in
+       the sales file) — that is the pre-5a contract the export test pins. */
+    if(o.status !== 'Completed' && o.status !== 'PartiallyRefunded') return false;
     const d = new Date(o.createdAt);
     return d.getFullYear() === y && (d.getMonth() + 1) === m;
   }).sort(function(a, b){ return a.createdAt - b.createdAt || (a.orderNumber < b.orderNumber ? -1 : 1); });
   /* Month expenses and cost of goods — same formula as the Dashboard net profit:
-     net = total sales (sum of Completed order totals) - cost of goods
-           (current product costPrice x qty sold) - total expenses. */
+     net = net sales (sum of netOrderTotal) - cost of goods (current
+     product costPrice x qty sold, scaled by each order's kept fraction) -
+     total expenses. A refunded item went back to stock, so its cost is
+     not a cost of goods sold. */
   const monthExpenses = DB.expenses.filter(function(e){
     const d = new Date(e.date);
     return d.getFullYear() === y && (d.getMonth() + 1) === m;
   }).sort(function(a, b){ return a.date - b.date; });
   const expTotal = round2(monthExpenses.reduce(function(s,e){ return s + (e.amount || 0); }, 0));
   const costMonth = round2(orders.reduce(function(s,o){
-    return s + (o.items || []).reduce(function(a,it){
+    const kept = (o.total > 0) ? netOrderTotal(o) / o.total : 0;
+    return s + kept * (o.items || []).reduce(function(a,it){
       const p = prodById(it.productId); return a + (p ? p.costPrice * it.quantity : 0);
     }, 0);
   }, 0));
@@ -168,6 +175,12 @@ function buildSalesXlsx(monthVal){
       totalQty += it.quantity || 0;
       totalLine = round2(totalLine + (it.lineTotal || 0));
     });
+    /* One negative line per approved refund, so the detail total equals
+       the net Summary total instead of the gross. */
+    orderRefunds(o.id).filter(function(r){ return r.status === 'approved' && (r.kind === 'refund' || r.kind === 'void'); }).forEach(function(r){
+      salesRows.push([D(r.createdAt, 3), S(o.orderNumber), S(r.refundNumber), S(''), N(0, 6), N(0, 4), N(0, 4), N(-(r.total || 0), 4), S(r.refundMethod ? tPay(r.refundMethod) : ''), S(''), S(cust ? cust.name : t('common.walkIn'))]);
+      totalLine = round2(totalLine - (r.total || 0));
+    });
   });
   salesRows.push([S(t('orders.xTotal'), 1), null, null, null, N(totalQty, 7), null, null, N(totalLine, 5), null, null, null]);
   /* ---- Summary ---- */
@@ -175,11 +188,12 @@ function buildSalesXlsx(monthVal){
   let grandOrders = 0, grandTotal = 0;
   orders.forEach(function(o){
     const key = fmtDay(o.createdAt);
+    const net = netOrderTotal(o);
     byDay[key] = byDay[key] || {count:0, total:0};
-    byDay[key].count++; byDay[key].total = round2(byDay[key].total + o.total);
+    byDay[key].count++; byDay[key].total = round2(byDay[key].total + net);
     byPay[o.paymentMethod] = byPay[o.paymentMethod] || {count:0, total:0};
-    byPay[o.paymentMethod].count++; byPay[o.paymentMethod].total = round2(byPay[o.paymentMethod].total + o.total);
-    grandOrders++; grandTotal = round2(grandTotal + o.total);
+    byPay[o.paymentMethod].count++; byPay[o.paymentMethod].total = round2(byPay[o.paymentMethod].total + net);
+    grandOrders++; grandTotal = round2(grandTotal + net);
   });
   const sumRows = [[S(t('orders.xDate'), 1), S(t('orders.xOrders'), 1), S(t('orders.xTotal'), 1)]];
   Object.keys(byDay).sort().forEach(function(k){
@@ -244,21 +258,31 @@ function exportMonthExcel(){
 }
 
 function renderDashboard(){
-  const done = DB.orders.filter(function(o){ return o.status === 'Completed'; });
+  /* Net sales (Stage 5a): a PartiallyRefunded order counts at
+     total − refundedTotal, a Refunded/Voided one at 0 — see netOrderTotal()
+     in refunds.js. The refunded amount shows as its own line so the
+     subtraction is visible, not hidden. */
+  const done = DB.orders.filter(function(o){ return o.status === 'Completed' || o.status === 'PartiallyRefunded'; });
   const today = done.filter(function(o){ return isToday(o.createdAt); });
   const month = done.filter(function(o){ return isThisMonth(o.createdAt); });
   const expMonth = DB.expenses.filter(function(e){ return isThisMonth(e.date); });
   const expTotal = expMonth.reduce(function(s,e){ return s + e.amount; }, 0);
-  const monthSales = month.reduce(function(s,o){ return s + o.total; }, 0);
+  const monthSales = month.reduce(function(s,o){ return s + netOrderTotal(o); }, 0);
+  const now = new Date();
+  const monthRefunds = round2(refundsInPeriod(new Date(now.getFullYear(), now.getMonth(), 1).getTime(), new Date(now.getFullYear(), now.getMonth() + 1, 1).getTime()).reduce(function(s,r){ return s + (r.total || 0); }, 0));
   const costMonth = month.reduce(function(s,o){
-    return s + o.items.reduce(function(a,it){
+    /* COGS scales with the kept fraction of the order: a refunded item
+       went back to stock, so its cost is not a cost of goods sold. */
+    const kept = (o.total > 0) ? netOrderTotal(o) / o.total : 0;
+    return s + kept * o.items.reduce(function(a,it){
       const p = prodById(it.productId); return a + (p ? p.costPrice * it.quantity : 0);
     }, 0);
   }, 0);
-  document.getElementById('mToday').textContent = money(today.reduce(function(s,o){ return s + o.total; }, 0));
+  document.getElementById('mToday').textContent = money(today.reduce(function(s,o){ return s + netOrderTotal(o); }, 0));
   document.getElementById('mTodayOrders').textContent = t('dashboard.ordersToday', {count: today.length});
   document.getElementById('mMonth').textContent = money(monthSales);
   document.getElementById('mMonthOrders').textContent = t('dashboard.ordersMonth', {count: month.length});
+  document.getElementById('mMonthRefunds').textContent = money(monthRefunds);
   document.getElementById('mExp').textContent = money(expTotal);
   document.getElementById('mExpCount').textContent = t('dashboard.expenseCount', {count: expMonth.length});
   document.getElementById('mNet').textContent = money(monthSales - costMonth - expTotal);
@@ -287,6 +311,10 @@ function renderOrders(){
   if(expBtn) expBtn.style.display = can('reports') ? '' : 'none';
   const expMonth = document.getElementById('exportMonth');
   if(expMonth) expMonth.style.display = can('reports') ? '' : 'none';
+  bindOrdersTabs();
+  document.getElementById('pendingApprovals').innerHTML = renderPendingApprovalsHtml();
+  bindPendingApprovals();
+  if(ordersTab === 'refunds') renderRefundList();
   const q = (document.getElementById('orderSearch').value || '').trim().toLowerCase();
   const f = document.getElementById('orderStatusFilter').value;
   const list = DB.orders.filter(function(o){
@@ -298,11 +326,11 @@ function renderOrders(){
   document.getElementById('ordersDetail').textContent = t('orders.detail', {count: DB.orders.length});
   document.getElementById('orderList').innerHTML = list.length ? list.map(function(o){
     const cust = custById(o.customerId);
-    const badge = o.status === 'Completed' ? 'good' : o.status === 'Refunded' ? 'warn' : o.status === 'Pending' ? 'warn' : 'bad';
+    const badge = o.status === 'Completed' ? 'good' : o.status === 'PartiallyRefunded' ? 'warn' : o.status === 'Refunded' ? 'warn' : o.status === 'Pending' ? 'warn' : 'bad';
     return '<button type="button" class="list-row" data-order="' + o.id + '" style="width:100%;background:transparent;border-left:0;border-right:0;border-top:0;text-align:left;cursor:pointer">' +
       '<div class="grow"><strong>' + esc(o.orderNumber) + '</strong><small>' + fmtDate(o.createdAt) + ' · ' + esc(cust ? cust.name : t('common.walkIn')) + ' · ' + esc(tPay(o.paymentMethod)) + '</small></div>' +
       '<span class="badge ' + badge + '">' + esc(tStatus(o.status)) + '</span>' +
-      '<div class="amt">' + money(o.total) + '</div></button>';
+      '<div class="amt">' + money(netOrderTotal(o)) + (o.status === 'PartiallyRefunded' ? '<br><small><s>' + money(o.total) + '</s></small>' : '') + '</div></button>';
   }).join('') : '<div class="empty"><h3>' + esc(t('orders.noOrders')) + '</h3></div>';
   document.querySelectorAll('[data-order]').forEach(function(b){
     b.addEventListener('click', function(){ showReceipt(b.dataset.order, false); });
