@@ -491,6 +491,21 @@ body.logged-out .bottom-nav, body.logged-out .more-sheet{display:none!important}
 .login-lang-sheet button.active::after{content:'✓';color:var(--accent-strong)}
 
 /* ---------- print: receipt only ---------- */
+
+/* ================= Stage 5c — Reports ================= */
+.rep-picker{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}
+@media(min-width:900px){.rep-picker{grid-template-columns:repeat(3,1fr)}}
+.rep-picker button{border:1px solid var(--border);background:var(--surface-2);border-radius:10px;padding:12px 10px;font-size:13px;font-weight:650;color:var(--text);cursor:pointer;text-align:left}
+.rep-picker button.active{background:#ede9fe;border-color:#6d28d9;color:#4c1d95}
+html.dark .rep-picker button.active{background:#2d2342;color:#c4b5fd}
+.rep-table{width:100%;border-collapse:collapse;font-size:13px}
+.rep-table th{background:#ede9fe;color:#4c1d95;text-align:left;padding:8px;border-bottom:1px solid var(--border);white-space:nowrap}
+html.dark .rep-table th{background:#2d2342;color:#c4b5fd}
+.rep-table td{padding:8px;border-bottom:1px solid var(--border);vertical-align:top}
+.rep-table td.num,.rep-table th.num{text-align:right;white-space:nowrap}
+.rep-table tr.total-row td{font-weight:700;background:var(--surface-2)}
+.stale-amber{color:var(--warn)}
+
 @media print{
   html{color-scheme:light}
   body{background:#fff}
@@ -500,3 +515,8 @@ body.logged-out .bottom-nav, body.logged-out .more-sheet{display:none!important}
   #printArea .receipt-paper{box-shadow:none;border:0;margin:0;background:#fff!important;color:#111!important}
 }
 #printArea{display:none}
+.print-report{color:#111;background:#fff}
+.print-report table{width:100%;border-collapse:collapse;font-size:12px;color:#111}
+.print-report th,.print-report td{border:1px solid #999;padding:5px 7px;text-align:left}
+.print-report th{background:#eee}
+.print-report td.num,.print-report th.num{text-align:right}

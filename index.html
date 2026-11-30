@@ -93,11 +93,20 @@
       <div><p class="eyebrow" data-t="dashboard.eyebrow">Business pulse</p><h1 data-t="dashboard.title">Today at a glance</h1><p data-t="dashboard.detail">Live totals from this register's ledger.</p></div>
     </div>
     <div id="syncBanner" class="sync-banner hidden"><span class="sync-banner-text"></span></div>
+    <p class="muted" id="dashStale" style="margin:0 0 10px">—</p>
+    <div class="row wrap hidden" id="dashBranchWrap" style="margin-bottom:10px">
+      <div class="field" style="margin:0"><span data-t="reports.branch">Branch</span><select id="dashBranch" style="width:auto;min-width:180px"></select></div>
+    </div>
+    <p class="muted hidden" id="dashEstWarn" style="margin:0 0 10px;color:var(--warn)"></p>
     <div class="metric-strip">
-      <div class="metric"><span data-t="dashboard.todaySales">Today's sales</span><strong id="mToday">—</strong><small id="mTodayOrders">—</small></div>
+      <div class="metric"><span data-t="dashboard.todaySales">Today's sales</span><strong id="mToday">—</strong><small id="mTodayOrders">—</small><small style="display:block" id="mTodaySub"></small></div>
+      <div class="metric"><span data-t="dashboard.weekSales">This week's sales</span><strong id="mWeek">—</strong><small id="mWeekOrders">—</small><small style="display:block" id="mWeekSub"></small></div>
       <div class="metric"><span data-t="dashboard.monthSales">This month's sales</span><strong id="mMonth">—</strong><small id="mMonthOrders">—</small><small style="display:block"><span data-t="refunds.refundsMonth">Refunds this month</span>: <span id="mMonthRefunds">—</span></small></div>
+      <div class="metric"><span data-t="dashboard.yearSales">This year's sales</span><strong id="mYear">—</strong><small id="mYearOrders">—</small><small style="display:block" id="mYearSub"></small></div>
+      <div class="metric"><span data-t="dashboard.totalOrders">Total orders</span><strong id="mOrders">—</strong><small id="mOrdersSub">—</small></div>
       <div class="metric"><span data-t="dashboard.expenses">Expenses (this month)</span><strong id="mExp">—</strong><small id="mExpCount">—</small></div>
-      <div class="metric"><span data-t="dashboard.netProfit">Net profit (this month)</span><strong id="mNet">—</strong><small data-t="dashboard.netDetail">Sales minus cost &amp; expenses</small></div>
+      <div class="metric" id="metricGross"><span data-t="dashboard.grossProfit">Gross profit (this month)</span><strong id="mGross">—</strong><small id="mGrossSub">—</small></div>
+      <div class="metric" id="metricNet"><span data-t="dashboard.netProfit">Net profit (this month)</span><strong id="mNet">—</strong><small id="mNetSub">—</small></div>
     </div>
     <div class="dash-grid">
       <div class="panel">
@@ -105,8 +114,17 @@
         <div class="top-list" id="topProducts"></div>
       </div>
       <div class="panel">
+        <div class="panel-head"><div><h2 data-t="dashboard.topCategories">Best selling categories</h2><p data-t="dashboard.topCatDetail">Top categories this month</p></div></div>
+        <div class="top-list" id="topCategories"></div>
+      </div>
+      <div class="panel">
         <div class="panel-head"><div><h2 data-t="dashboard.stockAttention">Stock attention</h2><p id="lowStockNote">—</p></div><button class="btn ghost" type="button" id="openInventoryBtn" data-t="dashboard.openInventory">Open inventory</button></div>
         <div class="top-list" id="lowStockList"></div>
+        <p class="muted" id="lowStockValue" style="margin:10px 0 0"></p>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><div><h2 data-t="dashboard.recentSales">Recent sales</h2><p data-t="dashboard.recentDetail">Latest sales on this device</p></div></div>
+        <div class="top-list" id="recentSales"></div>
       </div>
     </div>
   </section>
@@ -116,7 +134,7 @@
     <div class="catalog-pane">
       <div class="pos-toolbar">
         <button class="btn icon-btn" type="button" id="posBackBtn" aria-label="Back">‹</button>
-        <div class="pos-title"><h1 data-t="pos.title">New sale</h1><small id="posSubtitle">Register 02 · Morning shift</small></div>
+        <div class="pos-title"><h1 data-t="pos.title">New sale</h1><small id="posSubtitle">—</small></div>
         <div class="menu-wrap">
           <button class="btn icon-btn" type="button" id="posMenuBtn" aria-label="Menu">⋯</button>
           <div class="menu-pop hidden" id="posMenu">
@@ -279,6 +297,41 @@
     </div>
   </section>
 
+
+  <!-- ======== REPORTS (Stage 5c) ======== -->
+  <section class="page hidden" id="view-reports">
+    <div class="page-head">
+      <div><p class="eyebrow">📊</p><h1 id="reportsTitle" data-t="reports.title">Reports</h1><p class="muted" id="reportsStale">—</p></div>
+      <div class="head-actions">
+        <button class="btn hidden" type="button" id="reportExcelBtn">📊 <span data-t="reports.exportExcel">Excel</span></button>
+        <button class="btn hidden" type="button" id="reportCsvBtn"><span data-t="reports.exportCsv">CSV</span></button>
+        <button class="btn hidden" type="button" id="reportPrintBtn">🖨 <span data-t="reports.print">Print</span></button>
+      </div>
+    </div>
+    <div class="order-tabs" role="tablist" id="reportTabs" style="display:flex;gap:6px;margin-bottom:14px;flex-wrap:wrap"></div>
+    <div class="panel" id="reportFilterPanel">
+      <div class="row wrap" style="gap:10px;align-items:flex-end">
+        <div class="field" id="repFromWrap" style="margin:0"><span data-t="reports.from">From</span><input type="date" id="repFrom"></div>
+        <div class="field" id="repToWrap" style="margin:0"><span data-t="reports.to">To</span><input type="date" id="repTo"></div>
+        <div class="field hidden" id="repBranchWrap" style="margin:0"><span data-t="reports.branch">Branch</span><select id="repBranch" style="width:auto;min-width:150px"></select></div>
+        <div class="field hidden" id="repStaffWrap" style="margin:0"><span data-t="reports.staff">Staff</span><select id="repStaff" style="width:auto;min-width:150px"></select></div>
+        <div class="field hidden" id="repMethodWrap" style="margin:0"><span data-t="reports.paymentMethod">Payment Method</span><select id="repMethod" style="width:auto;min-width:150px"></select></div>
+      </div>
+      <div class="row wrap" id="repPresets" style="margin-top:10px;gap:6px">
+        <button type="button" class="btn" data-preset="today" data-t="reports.today">Today</button>
+        <button type="button" class="btn" data-preset="week" data-t="reports.thisWeek">This week</button>
+        <button type="button" class="btn" data-preset="month" data-t="reports.thisMonth">This month</button>
+        <button type="button" class="btn" data-preset="year" data-t="reports.thisYear">This year</button>
+      </div>
+      <p class="muted" id="repStaleLine" style="margin:10px 0 0">—</p>
+    </div>
+    <div class="panel" id="reportPickerWrap">
+      <div class="panel-head"><div><h2 data-t="reports.pickReport">Choose a report</h2></div></div>
+      <div class="rep-picker" id="reportPicker"></div>
+      <div id="reportContent" style="margin-top:14px"></div>
+    </div>
+  </section>
+
   <!-- ======== CUSTOMERS ======== -->
   <section class="page hidden" id="view-customers">
     <div class="page-head">
@@ -412,6 +465,7 @@
     <button type="button" data-lang="my">မြန်မာ</button>
     <button type="button" data-lang="en">English</button>
   </div>
+  <button type="button" data-nav="reports">📊 <span data-t="reports.title">Reports</span></button>
   <button type="button" data-nav="inventory">📦 <span data-t="nav.inventory">Inventory</span></button>
   <button type="button" data-nav="customers">👥 <span data-t="nav.customers">Customers</span></button>
   <button type="button" data-nav="expenses">💸 <span data-t="nav.expenses">Expenses</span></button>

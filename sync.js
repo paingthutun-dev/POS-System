@@ -217,6 +217,9 @@ function flushOutbox(opts){
             if(opts.pullAfter === false){ setSyncStatus(computeStatus()); return true; }
             return pullAll({ delta: true }).catch(function(){ return false; }).then(function(){
               setSyncStatus(computeStatus());
+              /* Stage 5c: a successful sync changes server state — re-run
+                 the open report / dashboard on the fresh numbers. */
+              if(typeof onSyncCompleted === 'function'){ try{ onSyncCompleted(); }catch(e){} }
               return true;
             });
           });

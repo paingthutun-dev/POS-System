@@ -465,6 +465,39 @@ function sbRpc(fn, params){
   });
 }
 
+/* ================= Stage 5c — report RPCs ================= */
+/* Call a report function (report_dashboard, report_sales_daily, …) through
+   sbRpc and normalise the failure: the caller gets an Error with .code
+   'AUTH' (401 / no session — the login redirect already fired), 'FORBIDDEN'
+   (the server's role check refused — never retry, never fall back to local
+   data, never show a partial table) or 'OFFLINE' (the request never
+   reached the server — the caller may use the local mirror instead).
+   A report function returns a SETOF, so PostgREST answers an ARRAY of rows
+   (one row for report_dashboard / report_daily_close); reportRpc returns
+   that array untouched — callers unwrap it. */
+function reportRpc(fn, args){
+  return sbRpc(fn, args).catch(function(e){
+    const err = new Error(rpcErrorMessage(e) || String((e && e.message) || e));
+    const code = rpcErrorCode(e);
+    /* FORBIDDEN covers the server's role refusals (FORBIDDEN) and the
+       membership errors (NOT_A_MEMBER / NO_BRANCH_ASSIGNED /
+       NO_STAFF_LINK): the caller must show the access message, never a
+       local fallback. A 4xx/5xx the server DID answer is 'ERROR' — the
+       server was reached, so the offline mirror must not stand in for
+       it. Only a request that never reached the server is 'OFFLINE'. */
+    if(code === 'FORBIDDEN' || code === 'NOT_A_MEMBER' || code === 'NO_BRANCH_ASSIGNED' || code === 'NO_STAFF_LINK' || /FORBIDDEN/.test(err.message)) err.code = 'FORBIDDEN';
+    else if(!authSession || (e && e.message === 'no session') || /\b401\b/.test(err.message)) err.code = 'AUTH';
+    else if(isNetworkError(e)) err.code = 'OFFLINE';
+    else err.code = 'ERROR';
+    err.serverCode = code;
+    err.cause = e;
+    throw err;
+  });
+}
+/* One row out of a report RPC result (PostgREST returns an array; a void
+   answer is null). */
+function reportRow(res){ return Array.isArray(res) ? (res[0] || null) : res; }
+
 /* Pull one table, ALWAYS scoped to this shop. There is no unfiltered
    fallback: if the shop is not resolved (offline, or resolution failed),
    the pull fails closed — the app keeps its local data and never fetches
