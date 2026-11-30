@@ -495,6 +495,11 @@ function enterApp(){
   const lastShop = loadLocalShopId();
   if((lastOwner && authUid() && lastOwner !== authUid()) || (cachedShop && lastShop && cachedShop !== lastShop)) DB = seedData();
   showView(landingView());
+  /* 1.0.24 — the stack starts with TWO home entries (a guard entry below
+     home), so a back press at home is consumed instead of exiting the
+     app; the user exits with the Android Home key. */
+  replaceNavState();
+  pushNavState();
   /* Resolve this user's memberships first (a staff account links itself
      via claim_staff_link, best effort), then pull — so the first pull is
      already scoped to the right shop and role. Resolution never rejects:
@@ -754,6 +759,9 @@ function switchShop(shopId){
     saveLocalShopId(activeShopId);
     applyRoleUI();
     showView(landingView());
+    /* 1.0.24 — a shop switch restarts the stack at home, guard entry included */
+    replaceNavState();
+    pushNavState();
     initialSync();
     if(can('staff_manage') || can('stock_manage')) refreshShopDirectory();
   });

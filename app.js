@@ -155,7 +155,7 @@ function atDay(offset, h, m){
 
 /* ================= seed demo data (mirrors hosted POS demo) ================= */
 
-const APP_VERSION = '1.0.23'; /* shown on the login screen and in Settings → About */
+const APP_VERSION = '1.0.24'; /* shown on the login screen and in Settings → About */
 
 function toast(msg){
   /* A 401 redirect sends the user to the login screen; the failing
@@ -201,7 +201,9 @@ const BOTTOM_NAV = ['dashboard','pos','products','orders','more'];
    role cannot open is hidden from the nav and refused by showView. */
 const VIEW_PERMS = { dashboard:'reports', pos:'sell', products:'products_read', inventory:'inventory_read', orders:'view_own_orders', customers:'customers_add', expenses:'expenses_add', settings:'settings_device' };
 
-function landingView(){ return can('reports') ? 'dashboard' : 'pos'; }
+/* The home view is New Sale for every role (1.0.24): the register is what
+   the shop opens on, and Dashboard stays one tap away on the bottom nav. */
+function landingView(){ return 'pos'; }
 
 function showView(id){
   if(id === 'more'){ document.getElementById('moreSheet').classList.toggle('hidden'); return; }
@@ -224,6 +226,42 @@ function showView(id){
   window.scrollTo(0, 0);
 }
 
+/* 1.0.24 — Android back button via the History API (the TWA webview is
+   Chrome, so no native bridge is needed). showView() itself never touches
+   history: goView() is the user-navigation entry (nav taps, header back)
+   and pushes the view actually landed on; enterApp()/switchShop seed the
+   stack with TWO home entries (a guard entry below home), so a back press
+   AT home pops the guard instead of exiting the app — the user exits with
+   the Android Home key instead. */
+function pushNavState(){
+  try{ history.pushState({ view: curView }, ''); }catch(e){}
+}
+function replaceNavState(){
+  try{ history.replaceState({ view: curView }, ''); }catch(e){}
+}
+function goView(id){
+  const before = curView;
+  showView(id);
+  /* 'more' only toggles a sheet and a denied view falls back to the
+     landing view — push the view actually shown, and nothing when the
+     view did not change (tapping the active tab). */
+  if(curView && curView !== before) pushNavState();
+}
+/* Close the topmost open overlay, if any (visual z-order: scanner 90 >
+   modal 80 > more sheet 49 > header menu 40). Returns true when one was
+   closed. */
+function closeTopOverlay(){
+  const scan = document.getElementById('scanWrap');
+  if(scan && !scan.classList.contains('hidden')){ closeScanner(); return true; }
+  const modal = document.getElementById('modalWrap');
+  if(modal && !modal.classList.contains('hidden')){ closeModal(); return true; }
+  const more = document.getElementById('moreSheet');
+  if(more && !more.classList.contains('hidden')){ more.classList.add('hidden'); return true; }
+  const menu = document.getElementById('posMenu');
+  if(menu && !menu.classList.contains('hidden')){ menu.classList.add('hidden'); return true; }
+  return false;
+}
+
 function buildNav(){
   const navList = NAV.filter(function(n){ return can(VIEW_PERMS[n.id]); });
   document.getElementById('sideNavBtns').innerHTML = navList.map(function(n){
@@ -240,7 +278,7 @@ function buildNav(){
     return '<button type="button" data-nav="' + id + '"><span class="ico">' + n.icon + '</span><span data-t="nav.' + id + '">' + t('nav.' + id) + '</span></button>';
   }).join('');
   document.querySelectorAll('#sideNavBtns [data-nav], #bottomNav [data-nav]').forEach(function(el){
-    el.addEventListener('click', function(){ showView(el.dataset.nav); });
+    el.addEventListener('click', function(){ goView(el.dataset.nav); });
   });
   /* Rebuilding the rails wipes the .active marker showView() set on the
      old buttons — re-apply it to the current view, or no nav button looks
@@ -250,7 +288,7 @@ function buildNav(){
 
 function bindStaticNav(){
   document.querySelectorAll('#posMenu [data-nav], #moreSheet [data-nav]').forEach(function(el){
-    el.addEventListener('click', function(){ showView(el.dataset.nav); });
+    el.addEventListener('click', function(){ goView(el.dataset.nav); });
   });
 }
 
@@ -442,7 +480,7 @@ function bootApp(){
       authRefresh().then(function(s){ if(s) enterApp(); else showLoginExpired(); });
     }
   }
-  document.getElementById('posBackBtn').addEventListener('click', function(){ showView(landingView()); });
+  document.getElementById('posBackBtn').addEventListener('click', function(){ goView(landingView()); });
   // Rotation / resize can change the grid's column count, which changes the
   // page size — re-render the POS grid so the pager stays correct.
   let posResizeTimer = null;
@@ -455,6 +493,20 @@ function bootApp(){
       const cols = getComputedStyle(grid).gridTemplateColumns.split(' ').filter(function(s){ return s; }).length;
       if(cols && cols !== lastPosCols){ lastPosCols = cols; renderPos(); }
     }, 200);
+  });
+  /* 1.0.24 — Android back button. An open overlay closes first (and the
+     popped entry is re-pushed so the stack stays in sync — the entry was
+     already popped by the press itself). A back press AT home never exits:
+     the popped state is home while already home, so re-arm the guard
+     entry (push home again) and stay on New Sale — repeated presses keep
+     consuming the guard. Otherwise show the popped view, or home when the
+     state is null/unknown. showView() never pushes, so no re-entrancy
+     guard is needed here. */
+  window.addEventListener('popstate', function(e){
+    if(closeTopOverlay()){ pushNavState(); return; }
+    const v = (e.state && e.state.view) || landingView();
+    if(v === landingView() && curView === landingView()){ pushNavState(); return; }
+    showView(VIEW_PERMS[v] ? v : landingView());
   });
   document.getElementById('posMenuBtn').addEventListener('click', function(e){
     e.stopPropagation();
@@ -642,7 +694,7 @@ function bootApp(){
   document.getElementById('addExpenseBtn').addEventListener('click', openExpenseForm);
   document.getElementById('addStaffBtn').addEventListener('click', openStaffForm);
   document.getElementById('saveSettingsBtn').addEventListener('click', saveSettings);
-  document.getElementById('openInventoryBtn').addEventListener('click', function(){ showView('inventory'); });
+  document.getElementById('openInventoryBtn').addEventListener('click', function(){ goView('inventory'); });
   document.getElementById('moveSaveBtn').addEventListener('click', saveMovement);
   document.getElementById('moveCancelBtn').addEventListener('click', function(){
     document.getElementById('moveForm').classList.add('hidden'); moveProductId = null;

@@ -492,7 +492,7 @@ function showReceipt(orderId, justCompleted){
   });
   document.getElementById('rcDrawer').addEventListener('click', openDrawerManual);
   document.getElementById('rcNew').addEventListener('click', function(){
-    closeModal(); showView('pos');
+    closeModal(); goView('pos');
   });
   bindReceiptRefundButtons(order);
 }
