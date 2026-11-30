@@ -23,6 +23,7 @@ let lastSyncAt = null;     /* ms epoch of the last successful pull */
 let lastPullEmpty = false; /* the last pull found no rows in any table */
 let syncIncomplete = false; /* a count guard failed on the last pull */
 let flushBackoffStep = 0;
+let flushBlockedSingles = 0; /* 1.0.22: 403s single-failed this flush run */
 const BACKOFF_MS = [5000, 30000, 120000, 600000, 1800000];
 const PULL_PAGE = 500;
 const STALE_DAYS = 90;
@@ -77,7 +78,7 @@ function updateSyncErrorDetail(){
   var el = document.getElementById('syncErrorDetail');
   if(!el) return;
   var err = loadLastSyncError();
-  if(err && syncState === 'failed'){
+  if(err && (syncState === 'failed' || syncState === 'blocked')){
     el.hidden = false;
     el.textContent = err.table + (err.status ? ' · ' + err.status : '') + (err.detail ? ' · ' + err.detail : '');
   } else el.hidden = true;
@@ -122,17 +123,23 @@ function scheduleFlushRetry(){
    entry failed, log, continue. Transient (network, 5xx, 429) → stop,
    keep the rest pending, retry with backoff. 401 → the session died
    (handleAuthError redirects) → stop. 403 → the membership is gone
-   (suspended) → entries blocked → stop. */
+   (suspended) → entries blocked → stop. 1.0.22: a 403 with a LIVE
+   membership (fresh server probe) is about that one entry, not the
+   membership — the first such 403 in a run fails just that entry
+   (named in the last-error slot + failed log) and the flush continues;
+   only a second 403 in the same run, or a 403 with no live membership,
+   blocks everything. */
 function flushOutbox(opts){
   opts = opts || {};
   if(flushRunning) return Promise.resolve(false);
   if(!USE_IDB || !authSession) return Promise.resolve(false);
   flushRunning = true;
+  flushBlockedSingles = 0;
   setSyncStatus('syncing');
   return idb.table('outbox').where('status').equals('pending').sortBy('seq')
     .then(function(entries){
       entries = entries || [];
-      if(!entries.length){ flushRunning = false; return updateSyncCounts().then(function(){ if(syncCounts.failed === 0) clearLastSyncError(); setSyncStatus(computeStatus()); return true; }); }
+      if(!entries.length){ flushRunning = false; return updateSyncCounts().then(function(){ if(syncCounts.failed === 0 && syncCounts.blocked === 0) clearLastSyncError(); setSyncStatus(computeStatus()); return true; }); }
       const reset = entries.find(function(e){ return e.op === 'reset'; });
       const start = reset
         ? flushResetEntry(reset).then(function(){
@@ -160,7 +167,7 @@ function flushOutbox(opts){
           flushRunning = false;
           if(!stopped) flushBackoffStep = 0;
           return updateSyncCounts().then(function(){
-            if(syncCounts.failed === 0) clearLastSyncError();
+            if(syncCounts.failed === 0 && syncCounts.blocked === 0) clearLastSyncError();
             if(stopped){ scheduleFlushRetry(); setSyncStatus(computeStatus()); return false; }
             /* A successful flush changes server state (sales, stock) —
                pull the delta so the mirror converges (unless the caller
@@ -213,6 +220,36 @@ function flushEntry(entry){
       return idb.table('outbox').put(entry).then(function(){ return 'stop'; });
     }
     if(kind === 'blocked'){
+      /* 1.0.22 (F5/F6): a 403 used to block every pending entry while
+         hiding which call failed — the phone then showed only "no
+         permission (28)" with no way to learn more. Record the failing
+         call first (last-error slot + sync log), then decide with a
+         fresh server probe: a LIVE membership means the 403 is about
+         THIS entry, so fail just it (named in the failed log) and let
+         the flush continue; a dead membership — or a second 403 in the
+         same run — blocks everything. A probe that cannot tell falls
+         back to the cached verdict. */
+      saveLastSyncError(entry.table || entry.rpc || '', err);
+      if(flushBlockedSingles === 0){
+        return probeActiveMembership().then(function(live){
+          if(live === null) live = hasActiveMembership();
+          if(live){
+            flushBlockedSingles++;
+            entry.status = 'failed';
+            entry.last_error = String((err && err.message) || err || '').slice(0, 300);
+            return idb.table('outbox').put(entry).then(function(){
+              logSyncEvent(entry, 'failed', entry.last_error);
+              if(entry.op === 'rpc' && entry.rpc === 'complete_sale') markSaleFailed(entry, entry.last_error);
+              if(entry.op === 'rpc' && (entry.rpc === 'record_stock_movement' || entry.rpc === 'transfer_stock' || entry.rpc === 'receive_purchase_order' || entry.rpc === 'reverse_movement')) markMovementFailed(entry, entry.last_error);
+              updateReservationCache();
+              return 'failed';
+            });
+          }
+          logSyncEvent(entry, 'blocked', String((err && err.message) || err || '').slice(0, 300));
+          return markEntriesBlocked().then(function(){ return 'stop'; });
+        });
+      }
+      logSyncEvent(entry, 'blocked', String((err && err.message) || err || '').slice(0, 300));
       return markEntriesBlocked().then(function(){ return 'stop'; });
     }
     /* Permanent failure: the entry is failed (not retried forever), the
@@ -471,6 +508,19 @@ function fromAppSettingsRow(r){
 function hasActiveMembership(){
   const m = loadMembership();
   return !!(m && m.shopId === activeShopId && m.role);
+}
+
+/* 1.0.22: fresh server probe for the membership question — the cached
+   verdict can be stale either way (a suspension the cache has not
+   learned yet, or a reactivation it has not learned either). Reads
+   ONLY the active row for this shop; never touches the cache or the
+   active shop. Returns true (live) / false (gone) / null (unreadable). */
+function probeActiveMembership(){
+  if(!authSession || !activeShopId) return Promise.resolve(null);
+  return fetch(SB_URL + '/rest/v1/shop_members?select=shop_id,role,branch_id&user_id=eq.' + encodeURIComponent(authUid()) + '&shop_id=eq.' + encodeURIComponent(activeShopId) + '&active=eq.true&limit=1', { headers: sbHeaders(false) })
+    .then(function(r){ if(!r.ok) throw new Error('probe ' + r.status); return r.json(); })
+    .then(function(rows){ return !!(rows && rows.length); })
+    .catch(function(){ return null; });
 }
 
 /* Cashiers read the products_public view, never the products table:
