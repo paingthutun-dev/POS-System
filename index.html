@@ -92,6 +92,7 @@
     <div class="page-head">
       <div><p class="eyebrow" data-t="dashboard.eyebrow">Business pulse</p><h1 data-t="dashboard.title">Today at a glance</h1><p data-t="dashboard.detail">Live totals from this register's ledger.</p></div>
     </div>
+    <div id="syncBanner" class="sync-banner hidden"><span class="sync-banner-text"></span></div>
     <div class="metric-strip">
       <div class="metric"><span data-t="dashboard.todaySales">Today's sales</span><strong id="mToday">—</strong><small id="mTodayOrders">—</small></div>
       <div class="metric"><span data-t="dashboard.monthSales">This month's sales</span><strong id="mMonth">—</strong><small id="mMonthOrders">—</small><small style="display:block"><span data-t="refunds.refundsMonth">Refunds this month</span>: <span id="mMonthRefunds">—</span></small></div>
@@ -119,6 +120,7 @@
         <div class="menu-wrap">
           <button class="btn icon-btn" type="button" id="posMenuBtn" aria-label="Menu">⋯</button>
           <div class="menu-pop hidden" id="posMenu">
+            <button type="button" id="posSyncLine" class="sync-line" data-nav="settings"><span class="sync-line-text">—</span></button>
             <div class="lang-toggle" id="posLangToggle">
               <button type="button" data-lang="my">မြန်မာ</button>
               <button type="button" data-lang="en">English</button>
@@ -377,7 +379,9 @@
       <div class="panel-head"><div><h2 data-t="settings.sync">Cloud sync</h2></div></div>
       <p class="muted" id="syncStatus">—</p>
       <p class="muted" id="syncErrorDetail" style="word-break:break-word" hidden></p>
-      <div class="row" style="margin-top:12px"><button class="btn" type="button" id="syncNowBtn" data-t="settings.syncNow">Sync now</button></div>
+      <p class="muted" id="syncLastSync">—</p>
+      <p class="muted"><span id="syncPendingCount">—</span> · <span data-t="sync.failedLogTitle">Failed syncs</span>: <span id="syncFailedCount">0</span></p>
+      <div class="row" style="margin-top:12px"><button class="btn" type="button" id="syncNowBtn" data-t="settings.syncNow">Sync now</button><button class="btn hidden" type="button" id="viewFailedBtn" data-t="sync.viewFailed">View failed syncs</button></div>
       <div class="row between" style="margin-top:14px">
         <span class="muted" id="signedInAs">—</span>
         <button class="btn" type="button" id="signOutBtn">🚪 <span data-t="login.signOut">Sign out</span></button>
@@ -443,6 +447,7 @@
 <div id="printArea"></div>
 
 <script src="app.js"></script>
+<script src="dexie.min.js"></script>
 <script src="database.js"></script>
 <script src="auth.js"></script>
 <script src="sync.js"></script>

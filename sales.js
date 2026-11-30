@@ -39,10 +39,13 @@ function cartTotals(discount){
 function addToCart(pid){
   const p = prodById(pid);
   if(!p || !p.active) return;
-  if(p.stock <= 0){ toast(t('pos.outOfStock')); return; }
+  /* Stage 5b: availability = ledger stock minus this device's pending
+     sales (a sale in the outbox has already claimed its stock). */
+  const avail = availableStock(p);
+  if(avail <= 0){ toast(t('pos.outOfStock')); return; }
   const line = cart.find(function(l){ return l.productId === pid; });
   const cur = line ? line.qty : 0;
-  if(cur + 1 > p.stock){ toast(t('pos.inStock', {count: p.stock})); return; }
+  if(cur + 1 > avail){ toast(t('pos.inStock', {count: avail})); return; }
   if(line) line.qty++;
   else cart.push({productId: pid, qty: 1});
   renderCart();
@@ -50,7 +53,7 @@ function addToCart(pid){
 
 function setQty(pid, qty){
   const p = prodById(pid); if(!p) return;
-  qty = Math.max(0, Math.min(p.stock, Math.floor(qty) || 0));
+  qty = Math.max(0, Math.min(availableStock(p), Math.floor(qty) || 0));
   const line = cart.find(function(l){ return l.productId === pid; });
   if(!line) return;
   if(qty === 0) cart = cart.filter(function(l){ return l.productId !== pid; });
@@ -104,10 +107,11 @@ function snapPosPage(){
 function posCardHtml(p){
   const price = effPrice(p), onSale = price < p.sellingPrice;
   const inCart = cartQty(p.id);
-  const stockTxt = p.stock === 0 ? '<em class="low">' + esc(t('pos.outOfStock')) + '</em>'
-    : p.stock <= p.minStock ? '<em class="low">' + esc(t('pos.inStock', {count: p.stock})) + '</em>'
-    : '<em>' + esc(t('pos.inStock', {count: p.stock})) + '</em>';
-  return '<button type="button" class="product-card' + (p.stock === 0 ? ' sold-out' : '') + '" data-pid="' + p.id + '"' + (p.stock === 0 ? ' disabled' : '') + '>' +
+  const avail = availableStock(p);
+  const stockTxt = avail === 0 ? '<em class="low">' + esc(t('pos.outOfStock')) + '</em>'
+    : avail <= p.minStock ? '<em class="low">' + esc(t('pos.inStock', {count: avail})) + '</em>'
+    : '<em>' + esc(t('pos.inStock', {count: avail})) + '</em>';
+  return '<button type="button" class="product-card' + (avail === 0 ? ' sold-out' : '') + '" data-pid="' + p.id + '"' + (avail === 0 ? ' disabled' : '') + '>' +
     (onSale ? '<span class="sale-badge">' + esc(t('products.sale')) + '</span>' : '') +
     (inCart > 0 ? '<span class="cart-count">' + inCart + '</span>' : '') +
     '<div class="product-photo">' + prodTile(p) + '</div>' +
@@ -192,7 +196,7 @@ function renderCart(){
       const price = effPrice(p);
       return '<div class="cart-item"><div class="cart-thumb">' + prodTile(p) + '</div><div class="cart-info"><strong>' + esc(p.name) + '</strong><small>' + esc(t('cart.each', {price: money(price)})) + '</small>' +
         '<span class="stepper"><button type="button" data-dec="' + p.id + '" aria-label="−">−</button>' +
-        '<input type="number" value="' + l.qty + '" min="0" max="' + p.stock + '" data-qty="' + p.id + '" aria-label="Qty">' +
+        '<input type="number" value="' + l.qty + '" min="0" max="' + availableStock(p) + '" data-qty="' + p.id + '" aria-label="Qty">' +
         '<button type="button" data-inc="' + p.id + '" aria-label="+">＋</button></span></div>' +
         '<div class="line-total"><strong>' + money(price * l.qty) + '</strong><button type="button" data-rm="' + p.id + '" aria-label="Remove">✕</button></div></div>';
     }).join('');
@@ -227,9 +231,20 @@ function renderCart(){
 
 /* ================= checkout & receipt ================= */
 
+/* Stage 5b: the idempotency key for the checkout in progress — generated
+   when the Payment sheet opens (one key per checkout attempt), so a
+   retry of the same checkout, or a flush after a lost reply, can never
+   mint a second sale. receiptOrderId is the order whose receipt is open
+   right now; applySaleSummary re-renders it when the flush confirms. */
+let checkoutKey = null;
+let receiptOrderId = null;
+
 function openCheckout(){
   if(deny('sell')) return;
   if(cart.length === 0) return;
+  checkoutKey = uuidv4(); /* MUST be a real UUID: complete_sale()
+    declares p_idempotency_key uuid — uid('ck-...') text is rejected by
+    PostgREST before the function runs (every 1.0.9 online sale failed). */
   const tot = cartTotals();
   const custOpts = DB.customers.map(function(c){
     return '<option value="' + c.id + '">' + esc(c.name) + (c.phone ? ' · ' + esc(c.phone) : '') + '</option>';
@@ -313,132 +328,114 @@ function openCheckout(){
   recalc();
 }
 
-/* Local order numbers (NS-2601…) are the OFFLINE FALLBACK only: when the
-   sale RPC cannot be reached at all, the sale is recorded locally as
-   Pending with one of these numbers and queued in the outbox (Stage 5b
-   flushes it — the server then replaces it with the real number). The
-   server mints the real number (PREFIX-YEAR-000001) for every online
-   sale; nothing here calls next_order_number() any more. */
-function localOrderNumber(){
-  if(typeof DB.nextOrderSeq !== 'number') DB.nextOrderSeq = 5;
-  const n = 'NS-2601' + String(1000 + DB.nextOrderSeq).slice(1);
-  DB.nextOrderSeq++;
-  return n;
-}
-
-/* One sale = one complete_sale() RPC call (STEP 4 §3). The server checks
-   the branch, locks the stock, computes the totals and writes the order,
-   order_items, payments and inventory_movements in one transaction, and
-   mints the invoice number (PREFIX-YEAR-000001). The idempotency key is
-   one per checkout attempt: a retry after a lost reply returns the
-   original order instead of a second one. The walk-in customer ('c4') is
-   sent as null — the server fills the name from the order row. */
+/* One sale = one outbox rpc entry (Stage 5b — the online and offline
+   paths are the same now). The local order is written Pending with NO
+   invoice number; the server mints the real number (PREFIX-YEAR-000001)
+   and the flush applies it in place (applySaleSummary). The goods
+   change hands either way, so the receipt shows immediately, marked
+   Pending until the server confirms. The walk-in customer ('c4') is
+   sent as null — the server fills the name from the order row. The
+   flush is scheduled right away: on a live connection it usually
+   confirms within a second. */
 function completeSaleRpc(payMethod, customerId, discount, r){
   const mem = loadMembership();
   const cashier = (mem && mem.staffName) || (authSession && authSession.displayName) || 'Admin';
-  const items = cart.map(function(l){
-    const p = prodById(l.productId);
-    return { product_id: p.id, quantity: l.qty, unit_price: effPrice(p) };
-  });
-  const checkoutKey = uuidv4(); /* MUST be a real UUID: complete_sale()
-    declares p_idempotency_key uuid — uid('ck-...') text is rejected by
-    PostgREST before the function runs (every 1.0.9 online sale failed). */
-  const payload = {
-    p_shop_id: activeShopId, p_branch_id: activeBranchId,
-    p_items: items, p_customer_id: (customerId && customerId !== 'c4' ? customerId : null),
-    p_order_discount: discount, p_payment_method: payMethod,
-    p_amount_received: r.received, p_idempotency_key: checkoutKey,
-    p_expected_total: r.total
-  };
-  return sbRpc('complete_sale', payload).then(function(summary){
-    applyServerOrder(summary, cashier, payMethod);
-  }).catch(function(err){
-    if(isNetworkError(err)){
-      /* Offline: hold the sale as Pending (see holdSaleOffline). */
-      holdSaleOffline(payMethod, customerId, discount, r, cashier, checkoutKey, payload);
-      return;
-    }
-    console.warn('[sale] complete_sale failed', err);
-    toast(mapRpcError(err));
-  });
-}
-
-/* The server's sale_summary() reply becomes the local order. The server
-   is the truth for numbers, totals and the invoice number; the till keeps
-   the local stock view in step from the items it just sold (the next
-   cloud pull replaces these rows with the server's own). */
-function applyServerOrder(summary, cashier, payMethod){
-  const mem = loadMembership();
-  const items = (summary.items || []).map(function(it){
-    return { productId: it.product_id, productName: it.product_name, sku: it.sku || '', quantity: it.quantity, unitPrice: Number(it.unit_price) || 0, discount: Number(it.discount) || 0, lineTotal: Number(it.line_total) || 0 };
-  });
-  const order = {
-    id: summary.order_id, orderNumber: summary.order_number, customerId: summary.customer_id || 'c4', cashier: cashier, staffId: (mem && mem.staffId) || null,
-    subtotal: Number(summary.subtotal) || 0, discount: Number(summary.discount) || 0, tax: Number(summary.tax) || 0, total: Number(summary.total) || 0, refundedTotal: 0,
-    paymentMethod: summary.payment_method || payMethod, amountReceived: Number(summary.amount_received) || 0, changeAmount: Number(summary.change_amount) || 0,
-    status: summary.status || 'Completed', createdAt: (summary.created_at ? Date.parse(summary.created_at) : Date.now()), items: items
-  };
-  DB.orders.unshift(order);
-  /* local stock view: decrement what was just sold + a display-only
-     movement row (the server wrote the real one; the next pull replaces
-     this mirror). */
-  cart.forEach(function(l){
-    const p = prodById(l.productId);
-    if(!p) return;
-    const prev = p.stock;
-    p.stock = Math.max(0, p.stock - l.qty);
-    DB.movements.unshift({ id: uid('m'), productId: p.id, type: 'sale', quantity: -l.qty, previousStock: prev, newStock: p.stock, reference: order.orderNumber, note: t('inventory.sale'), staffId: order.staffId, createdAt: Date.now() });
-  });
-  save();
-  cart = [];
-  renderCurrent();
-  lastOrderId = order.id;
-  closeModal();
-  showReceipt(order.id, true);
-  toast(t('checkout.saleCompleted'));
-  if(payMethod === 'Cash') maybeAutoKick(order);
-}
-
-/* ⚠️ OFFLINE FALLBACK (Stage 4 — temporary, until Stage 5b): the sale
-   RPC could not be reached, so the sale is recorded locally as Pending
-   with a local number and queued in the outbox (posHtmlOutbox.v1).
-   NOTHING sends it yet — Stage 5b adds the flush worker. Do NOT re-enter
-   the same sale by hand: on flush, the idempotency key makes the server
-   return this one order instead of a second sale. The local stock
-   decrement below can disagree with the server if another device sold
-   the same product meanwhile (audit C-1 — fixed properly in 5b). */
-function holdSaleOffline(payMethod, customerId, discount, r, cashier, checkoutKey, payload){
-  const mem = loadMembership();
   const tot = cartTotals(discount);
-  const orderNum = localOrderNumber();
   const items = cart.map(function(l){
     const p = prodById(l.productId);
     const price = effPrice(p);
     return { productId: p.id, productName: p.name, sku: p.sku, quantity: l.qty, unitPrice: price, discount: 0, lineTotal: round2(price * l.qty) };
   });
   const order = {
-    id: uid('o'), orderNumber: orderNum, customerId: customerId || 'c4', cashier: cashier, staffId: (mem && mem.staffId) || null,
+    id: uid('o'), orderNumber: '', customerId: customerId || 'c4', cashier: cashier, staffId: (mem && mem.staffId) || null,
     subtotal: tot.subtotal, discount: discount, tax: r.tax, total: r.total,
     paymentMethod: payMethod, amountReceived: r.received, changeAmount: round2(Math.max(0, r.received - r.total)),
     status: 'Pending', refundedTotal: 0, createdAt: Date.now(), items: items
   };
+  const key = checkoutKey || uuidv4();
+  checkoutKey = null;
+  const payload = {
+    p_shop_id: activeShopId, p_branch_id: activeBranchId,
+    p_items: cart.map(function(l){
+      const p = prodById(l.productId);
+      return { product_id: p.id, quantity: l.qty, unit_price: effPrice(p) };
+    }),
+    p_customer_id: (customerId && customerId !== 'c4' ? customerId : null),
+    p_order_discount: discount, p_payment_method: payMethod,
+    p_amount_received: r.received, p_idempotency_key: key,
+    p_expected_total: r.total
+  };
   DB.orders.unshift(order);
-  cart.forEach(function(l){
-    const p = prodById(l.productId);
-    if(!p) return;
-    const prev = p.stock;
-    p.stock = Math.max(0, p.stock - l.qty);
-    DB.movements.unshift({ id: uid('m'), productId: p.id, type: 'sale', quantity: -l.qty, previousStock: prev, newStock: p.stock, reference: orderNum, note: t('inventory.sale'), staffId: order.staffId, createdAt: Date.now() });
-  });
-  queueHeldSale({ key: checkoutKey, payload: payload, localOrderId: order.id, createdAt: Date.now() });
-  save();
+  /* The order row AND the outbox entry land in one Dexie transaction
+     (save): the entry is never orphaned from its order. The reservation
+     cache is rebuilt from the outbox, so the register cannot sell the
+     same stock twice while this order is still pending. Returns the
+     save promise — the Confirm button's .finally() re-enables it on
+     the local write (the sale itself is fire-and-forget after that;
+     the flush confirms it with the server). */
+  const saved = save([
+    { op: 'put', table: 'orders', row: order },
+    { op: 'rpc', rpc: 'complete_sale', args: payload, idempotency_key: key, kind: 'sale', localOrderId: order.id }
+  ]);
   cart = [];
-  renderCurrent();
   lastOrderId = order.id;
   closeModal();
   showReceipt(order.id, true);
-  toast(t('checkout.savedOffline'));
+  toast(navigator.onLine ? t('checkout.saleCompleted') : t('checkout.savedOffline'));
+  /* Stage 5b: re-render AFTER the save lands — the reservation cache is
+     rebuilt from the outbox when the Dexie transaction commits, and only
+     then does the grid show the reserved stock. (Rendering synchronously
+     here showed the pre-sale stock while the receipt was open.) */
+  saved.then(function(){ renderCurrent(); });
   if(payMethod === 'Cash') maybeAutoKick(order);
+  scheduleFlush();
+  return saved;
+}
+
+/* The server's sale_summary() reply, applied IN PLACE to the Pending
+   order that was written at Confirm time: the server is the truth for
+   the order id, the invoice number and the totals. The local stock view
+   is decremented from the items just sold (the next pull replaces these
+   rows with the server's own). If the receipt is still open for this
+   order, it re-renders so the Pending banner gives way to the real
+   invoice number. */
+function applySaleSummary(entry, res){
+  const order = DB.orders.find(function(o){ return o.id === entry.localOrderId; });
+  if(!order) return;
+  order.id = res.order_id;
+  order.orderNumber = res.order_number;
+  order.customerId = res.customer_id || order.customerId;
+  order.subtotal = Number(res.subtotal) || order.subtotal;
+  order.discount = Number(res.discount) || order.discount;
+  order.tax = Number(res.tax) || order.tax;
+  order.total = Number(res.total) || order.total;
+  order.paymentMethod = res.payment_method || order.paymentMethod;
+  order.amountReceived = Number(res.amount_received) || order.amountReceived;
+  order.changeAmount = Number(res.change_amount) || order.changeAmount;
+  order.status = res.status || 'Completed';
+  order.createdAt = (res.created_at ? Date.parse(res.created_at) : order.createdAt);
+  order.items = (res.items || []).map(function(it){
+    return { productId: it.product_id, productName: it.product_name, sku: it.sku || '', quantity: it.quantity, unitPrice: Number(it.unit_price) || 0, discount: Number(it.discount) || 0, lineTotal: Number(it.line_total) || 0 };
+  });
+  order.items.forEach(function(it){
+    const p = prodById(it.productId);
+    if(p) p.stock = Math.max(0, p.stock - it.quantity);
+  });
+  /* The order's id changed (local uid → server uuid): drop the old-id
+     row from the store first, or the next load shows the sale twice. */
+  const done = function(){
+    save();
+    lastOrderId = order.id;
+    renderCurrent();
+    if(receiptOrderId === entry.localOrderId || receiptOrderId === order.id){
+      receiptOrderId = order.id;
+      showReceipt(order.id, true);
+      toast(t('checkout.saleCompleted'));
+    }
+  };
+  if(USE_IDB && entry.localOrderId && entry.localOrderId !== order.id){
+    idb.table('orders').delete(entry.localOrderId).then(done).catch(done);
+  } else done();
 }
 
 function receiptHtml(order){
@@ -451,7 +448,7 @@ function receiptHtml(order){
   }).join('');
   return '<div class="receipt-paper ' + cls + '">' +
     '<h3>' + esc(s.storeName) + '</h3><p>' + esc(s.address) + '<br>' + esc(s.phone) + '</p>' +
-    '<div class="receipt-meta"><span>' + esc(t('receipt.order')) + ': ' + esc(order.orderNumber) + '</span>' +
+    '<div class="receipt-meta"><span>' + esc(t('receipt.order')) + ': ' + (order.orderNumber ? esc(order.orderNumber) : esc(t('sync.pendingSale'))) + '</span>' +
     '<span>' + esc(t('receipt.date')) + ': ' + fmtDate(order.createdAt) + '</span>' +
     '<span>' + esc(t('receipt.cashier')) + ': ' + esc(order.cashier) + '</span>' +
     '<span>' + esc(t('receipt.customer')) + ': ' + esc(cust ? cust.name : t('common.walkIn')) + '</span></div>' +
@@ -471,6 +468,9 @@ function receiptHtml(order){
 function showReceipt(orderId, justCompleted){
   const order = DB.orders.find(function(o){ return o.id === orderId; });
   if(!order) return;
+  /* Stage 5b: remember which order's receipt is open — the flush
+     re-renders it in place when the server confirms the sale. */
+  receiptOrderId = orderId;
   /* A Pending (held offline) sale shows the sale as completed AND an
      amber notice below it — the goods changed hands, but the sale is NOT
      on the server yet and will be sent when the connection returns. */
@@ -478,7 +478,7 @@ function showReceipt(orderId, justCompleted){
   openModal(
     (justCompleted ? '<div class="success-mark">✓</div><h2 style="text-align:center;margin:0 0 14px">' + esc(t('checkout.saleCompleted')) + '</h2>' +
       (pending ? '<div class="pending-banner"><strong>' + esc(t('checkout.pendingSale')) + '</strong><p>' + esc(t('checkout.pendingNotice')) + '</p></div>' : '')
-      : '<header><h2>' + esc(t('receipt.title')) + ' · ' + esc(order.orderNumber) + '</h2><button class="btn icon-btn" type="button" data-close>✕</button></header>') +
+      : '<header><h2>' + esc(t('receipt.title')) + ' · ' + (order.orderNumber ? esc(order.orderNumber) : esc(t('sync.pendingSale'))) + '</h2><button class="btn icon-btn" type="button" data-close>✕</button></header>') +
     '<div id="receiptView">' + receiptHtml(order) + '</div>' +
     receiptRefundBlock(order) +
     '<div class="receipt-actions">' + receiptRefundButtons(order) + '<button class="btn" type="button" id="rcPrint">🖨 ' + esc(t('receipt.print')) + '</button>' +
@@ -569,14 +569,14 @@ function handleScan(code){
   }
   const p = DB.products.find(function(x){ return x.active && (x.barcode || '') === code; });
   if(p){
-    if(p.stock <= 0){ scanSetStatus(t('pos.outOfStock')); return; }
+    if(availableStock(p) <= 0){ scanSetStatus(t('pos.outOfStock')); return; }
     const before = cartQty(p.id);
     addToCart(p.id);
     if(cartQty(p.id) > before){
       if(navigator.vibrate) navigator.vibrate(80);
       scanSetStatus(t('scan.added', {name: p.name}));
     } else {
-      scanSetStatus(t('pos.inStock', {count: p.stock}));
+      scanSetStatus(t('pos.inStock', {count: availableStock(p)}));
     }
   } else {
     scanNotFoundCode = code;

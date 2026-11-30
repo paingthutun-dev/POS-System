@@ -1,33 +1,39 @@
-/* sync.js — split from pos-system.html 1.0.5 (mechanical split, no logic changes). Pull / push / schedule / status / wipe (current sync engine). */
+/* sync.js — Stage 5b sync engine (Dexie outbox + delta pull + tombstones).
+   Replaces the 1.0.5–1.0.20 push-all / pull-all / cloud-wins engine:
+   - pushCloud() / schedulePush() / flushPush() / flushPendingPush() are
+     gone. The outbox (Dexie, one entry per change) is the only writer.
+   - pullCloud() / cloudToLocal() / cloudHasRows() are gone. pullAll()
+     MERGES — it never replaces the local database (audit C-1).
+   - sbDelete() is gone: deletes go through sync_delete() via the outbox.
+   - The Stage-4 held-sale outbox (localStorage posHtmlOutbox.v1) is
+     adopted by the migration (database.js) and flushed by this worker.
+   - wipe_shop_data() is deliberately NOT used by the reset flush: it
+     deletes server orders too, and a restore / demo reset must keep the
+     server's sales history (Stage 4 decision). The reset flush deletes
+     only stale client-owned rows, via sync_delete(). */
 'use strict';
 
-let cloudReady = false;   /* false until the first pull finishes, so we never push stale local data over the cloud */
-
-let pushPending = false;  /* a save() made before the first pull finished — flush it once cloudReady is true, never drop it */
-
-let pendingWipe = false;  /* true when Restore demo data asked for a clean cloud before the next push */
-
-let syncTimer = null;
-
 let syncState = 'offline';
-
-function pullCloud(){
-  return Promise.all(SB_TABLES.map(sbGet)).then(function(results){
-    const out = {};
-    SB_TABLES.forEach(function(tb, i){ out[tb] = results[i] || []; });
-    return out;
-  });
-}
+let syncTimer = null;      /* debounce for scheduleFlush (800 ms) */
+let flushTimer = null;     /* backoff retry timer */
+let flushRunning = false;
+let manualSyncing = false;
+let syncCounts = { pending: 0, failed: 0, blocked: 0, reset: 0 };
+let lastSyncAt = null;     /* ms epoch of the last successful pull */
+let lastPullEmpty = false; /* the last pull found no rows in any table */
+let syncIncomplete = false; /* a count guard failed on the last pull */
+let flushBackoffStep = 0;
+const BACKOFF_MS = [5000, 30000, 120000, 600000, 1800000];
+const PULL_PAGE = 500;
+const STALE_DAYS = 90;
 
 /* Pushed-ids watermark: rows a role may INSERT but not UPDATE (a
    cashier's expenses) are sent only while they are new. Once a row is
-   pushed, its id is recorded here (per shop) so a later push never
+   pushed, its id is recorded here (per shop) so a later change never
    re-sends it as an upsert — a re-send would be an UPDATE and RLS would
-   reject it with 403, failing the whole chain.
-   Cleared on shop switch, restore, and wipe. NOTE (Stage 4): orders and
-   movements are server-owned now and are never pushed, so their
-   watermark keys are dead — kept in the shape only so an older saved
-   watermark still parses. */
+   reject it with 403. With the outbox a row is sent once per change, so
+   the watermark only matters for the cashier-expenses case now.
+   Cleared on shop switch, restore, and reset. */
 const PUSHED_KEY = 'posHtmlPushed.v1';
 function loadPushed(){
   try{
@@ -41,14 +47,9 @@ function savePushed(ids){
 }
 function clearPushed(){ try{ localStorage.removeItem(PUSHED_KEY); }catch(e){} }
 
-/* Held-sale outbox (Stage 4 fallback, temporary — Stage 5b builds the
-   real offline outbox that flushes this). When a sale cannot reach the
-   server because the network is down, sales.js records the order locally
-   as Pending and stores the RPC payload + idempotency key here. NOTHING
-   flushes this list yet: a held sale must be re-sent by hand (Stage 5b)
-   and must never be re-entered manually, or the shop sells the same
-   goods twice. The idempotency key is what makes the later flush safe —
-   replaying it returns the original order instead of a second one. */
+/* Held-sale outbox (Stage 4, localStorage). Read ONLY by the migration
+   (database.js migrateLocalToIdb), which adopts these entries into the
+   Dexie outbox and then deletes this key. Nothing else touches it. */
 const OUTBOX_KEY = 'posHtmlOutbox.v1';
 function loadOutbox(){
   try{
@@ -56,76 +57,6 @@ function loadOutbox(){
     if(d && d.shopId === activeShopId && Array.isArray(d.items)) return d.items;
   }catch(e){}
   return [];
-}
-function queueHeldSale(item){
-  try{
-    const items = loadOutbox();
-    if(items.some(function(x){ return x.key === item.key; })) return;
-    items.push(item);
-    localStorage.setItem(OUTBOX_KEY, JSON.stringify({ shopId: activeShopId, items: items }));
-  }catch(e){}
-}
-function removeHeldSale(key){
-  try{
-    const items = loadOutbox().filter(function(x){ return x.key !== key; });
-    localStorage.setItem(OUTBOX_KEY, JSON.stringify({ shopId: activeShopId, items: items }));
-  }catch(e){}
-}
-
-function pushCloud(){
-  if(!DB || !authSession) return Promise.resolve(false);
-  return ensureShop().then(function(shopId){
-    if(!shopId) return false; /* fail closed: never push rows with no shop */
-    if(pendingWipe){
-      return wipeShopData().then(function(){ pendingWipe = false; return pushCloud(); })
-        .catch(function(){ setSyncStatus('fail'); return false; });
-    }
-    /* Role-aware jobs: a role only pushes the tables it may write. Without
-       this, the chain would fail at the first forbidden table
-       (app_settings for a cashier) and the cashier's expenses would never
-       sync. SERVER-OWNED tables are NEVER pushed: orders, order_items,
-       payments, inventory_movements, refunds, refund_items and
-       stock_balances are written by the server RPCs only (complete_sale,
-       record_stock_movement, create_refund, …) — pushing them would be
-       rejected by RLS (orders are INSERT-by-owner only for a refund/void
-       path that does not exist yet; inventory_movements is INSERT-only;
-       stock_balances is INSERT-zero-only since Stage 4 04n) and would raise
-       an error for a fully valid sale. Refunds are also never pushed: they
-       are created only through the refund RPCs in refunds.js (a manager+
-       INSERT policy exists, but the app does not use it — the RPC is the
-       only writer, so status, totals and restock can never diverge from
-       the server). Sales reach the server through the complete_sale()
-       RPC in sales.js; stock changes through the inventory RPCs in
-       inventory.js. Insert-only tables send
-       new rows only (see the watermark above); the rest send everything,
-       as before. */
-    const pushed = loadPushed();
-    const isNew = function(table, id){ return pushed[table].indexOf(id) < 0; };
-    const jobs = [];
-    if(can('settings_shop')) jobs.push({ table:'app_settings', rows:[toAppSettingsRow(DB)], conflict:'shop_id', mark:null });
-    if(can('products_manage')) jobs.push({ table:'products', rows:DB.products.map(toProductRow), conflict:'id', mark:null });
-    jobs.push({ table:'customers', rows:DB.customers.map(toCustomerRow), conflict:'id', mark:null });
-    if(can('staff_manage')) jobs.push({ table:'staff', rows:DB.staff.map(toStaffRow), conflict:'id', mark:null });
-    jobs.push({ table:'expenses', rows:(can('expenses_manage') ? DB.expenses : DB.expenses.filter(function(e){ return isNew('expenses', e.id); })).map(toExpenseRow), conflict:'id', mark:can('expenses_manage') ? null : 'expenses' });
-    if(can('stock_manage')) jobs.push({ table:'suppliers', rows:(DB.suppliers || []).map(toSupplierRow), conflict:'id', mark:null });
-    if(can('stock_manage')) jobs.push({ table:'purchase_orders', rows:(DB.purchaseOrders || []).map(toPurchaseOrderRow), conflict:'id', mark:null });
-    if(can('stock_manage')) jobs.push({ table:'purchase_order_items', rows:(DB.purchaseOrderItems || []).map(toPurchaseOrderItemRow), conflict:'id', mark:null });
-    let chain = Promise.resolve();
-    jobs.forEach(function(job){
-      chain = chain.then(function(){
-        const send = job.table === 'products' ? sbUpsertProducts(job.rows) : sbUpsert(job.table, job.rows, job.conflict);
-        return send.then(function(){
-          /* Record the pushed ids immediately: if a later job fails, the
-             rows already sent are not re-sent as updates next time. */
-          if(job.mark){
-            job.rows.forEach(function(r){ if(pushed[job.mark].indexOf(r.id) < 0) pushed[job.mark].push(r.id); });
-            savePushed(pushed);
-          }
-        }).catch(function(err){ saveLastSyncError(job.table, err); throw err; });
-      });
-    });
-    return chain.then(function(){ clearLastSyncError(); setSyncStatus('ok'); saveOwner(authUid()); return true; }).catch(function(){ setSyncStatus('fail'); return false; });
-  });
 }
 
 /* Last sync error, for diagnosis (1.0.15): the failing table + the HTTP
@@ -146,20 +77,367 @@ function updateSyncErrorDetail(){
   var el = document.getElementById('syncErrorDetail');
   if(!el) return;
   var err = loadLastSyncError();
-  if(err && syncState === 'fail'){
+  if(err && syncState === 'failed'){
     el.hidden = false;
     el.textContent = err.table + (err.status ? ' · ' + err.status : '') + (err.detail ? ' · ' + err.detail : '');
   } else el.hidden = true;
 }
 
-function schedulePush(){
-  if(!cloudReady){ pushPending = true; return; }
-  clearTimeout(syncTimer);
-  syncTimer = setTimeout(function(){ pushCloud(); }, 800);
+/* ================= sync log ================= */
+/* sync_log (IndexedDB, capped at 200 rows, oldest pruned) records failed
+   entries, conflicts, blocks and resets — the failed-sync log view reads
+   it. Never throws: logging must not break the sync it records. */
+function logSyncEvent(entry, status, error){
+  if(!USE_IDB) return;
+  const row = { created_at: Date.now(), status: status, op: (entry && entry.op) || null, table: (entry && entry.table) || null, rpc: (entry && entry.rpc) || null, row_id: (entry && (entry.row_id || entry.localOrderId)) || null, error: (error || '').slice(0, 300), attempts: (entry && entry.attempts) || 0 };
+  idb.table('sync_log').add(row).then(function(){
+    return idb.table('sync_log').count().then(function(n){
+      if(n <= 200) return;
+      return idb.table('sync_log').orderBy('id').limit(n - 200).delete();
+    });
+  }).catch(function(){});
 }
 
-function flushPendingPush(){
-  if(pushPending){ pushPending = false; schedulePush(); }
+/* ================= flush scheduling ================= */
+function scheduleFlush(){
+  if(!USE_IDB || !authSession) return;
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(function(){ flushOutbox(); }, 800);
+}
+function stopFlushTimer(){
+  clearTimeout(syncTimer); syncTimer = null;
+  clearTimeout(flushTimer); flushTimer = null;
+}
+function scheduleFlushRetry(){
+  /* Backoff 5 s → 30 s → 2 min → 10 min → 30 min, then every 30 min. */
+  const delay = BACKOFF_MS[Math.min(flushBackoffStep, BACKOFF_MS.length - 1)];
+  flushBackoffStep++;
+  clearTimeout(flushTimer);
+  flushTimer = setTimeout(function(){ flushOutbox(); }, delay);
+}
+
+/* ================= the flush worker ================= */
+/* Reads pending entries in seq order, in three phases (catalog upserts →
+   RPC ops → deletes). One entry at a time. Permanent failure (4xx) →
+   entry failed, log, continue. Transient (network, 5xx, 429) → stop,
+   keep the rest pending, retry with backoff. 401 → the session died
+   (handleAuthError redirects) → stop. 403 → the membership is gone
+   (suspended) → entries blocked → stop. */
+function flushOutbox(opts){
+  opts = opts || {};
+  if(flushRunning) return Promise.resolve(false);
+  if(!USE_IDB || !authSession) return Promise.resolve(false);
+  flushRunning = true;
+  setSyncStatus('syncing');
+  return idb.table('outbox').where('status').equals('pending').sortBy('seq')
+    .then(function(entries){
+      entries = entries || [];
+      if(!entries.length){ flushRunning = false; return updateSyncCounts().then(function(){ if(syncCounts.failed === 0) clearLastSyncError(); setSyncStatus(computeStatus()); return true; }); }
+      const reset = entries.find(function(e){ return e.op === 'reset'; });
+      const start = reset
+        ? flushResetEntry(reset).then(function(){
+            return dropSupersededEntries(reset, entries);
+          }).then(function(){
+            /* Pending sales survive a reset (their orders survived the
+               restore by design) — flush them after the reset. */
+            return entries.filter(function(e){ return e.seq !== reset.seq && e.op === 'rpc' && e.rpc === 'complete_sale'; });
+          })
+        : Promise.resolve(entries);
+      return start.then(function(list){
+        const upserts = list.filter(function(e){ return e.op === 'upsert'; });
+        const rpcs = list.filter(function(e){ return e.op === 'rpc'; });
+        const deletes = list.filter(function(e){ return e.op === 'delete'; });
+        const ordered = upserts.concat(rpcs).concat(deletes);
+        let stopped = false;
+        let chain = Promise.resolve();
+        ordered.forEach(function(entry){
+          chain = chain.then(function(){
+            if(stopped) return;
+            return flushEntry(entry).then(function(res){ if(res === 'stop') stopped = true; });
+          });
+        });
+        return chain.then(function(){
+          flushRunning = false;
+          if(!stopped) flushBackoffStep = 0;
+          return updateSyncCounts().then(function(){
+            if(syncCounts.failed === 0) clearLastSyncError();
+            if(stopped){ scheduleFlushRetry(); setSyncStatus(computeStatus()); return false; }
+            /* A successful flush changes server state (sales, stock) —
+               pull the delta so the mirror converges (unless the caller
+               just pulled, e.g. initialSync / manualSync). */
+            if(opts.pullAfter === false){ setSyncStatus(computeStatus()); return true; }
+            return pullAll({ delta: true }).catch(function(){ return false; }).then(function(){
+              setSyncStatus(computeStatus());
+              return true;
+            });
+          });
+        });
+      });
+    })
+    .catch(function(e){
+      flushRunning = false;
+      console.warn('[sync] flush failed', e);
+      setSyncStatus(computeStatus());
+      return false;
+    });
+}
+
+function classifyFlushError(err){
+  if(!err) return 'permanent';
+  if(isNetworkError(err)) return 'transient';
+  const msg = String(err.message || err);
+  const m = msg.match(/(?:rpc \S+ |sb )(\d{3})/);
+  const status = m ? Number(m[1]) : 0;
+  if(status === 401) return 'auth';
+  if(status === 403) return 'blocked';
+  if(status === 429 || status >= 500) return 'transient';
+  if(status >= 400) return 'permanent';
+  return 'permanent';
+}
+
+function flushEntry(entry){
+  entry.attempts = (entry.attempts || 0) + 1;
+  entry.last_attempt_at = Date.now();
+  const run = entry.op === 'upsert' ? flushUpsert(entry)
+    : entry.op === 'delete' ? flushDelete(entry)
+    : entry.op === 'rpc' ? flushRpc(entry)
+    : Promise.resolve(null);
+  return run.then(function(){
+    return idb.table('outbox').delete(entry.seq).then(function(){
+      updateReservationCache();
+      return 'ok';
+    });
+  }).catch(function(err){
+    const kind = classifyFlushError(err);
+    if(kind === 'transient' || kind === 'auth'){
+      return idb.table('outbox').put(entry).then(function(){ return 'stop'; });
+    }
+    if(kind === 'blocked'){
+      return markEntriesBlocked().then(function(){ return 'stop'; });
+    }
+    /* Permanent failure: the entry is failed (not retried forever), the
+       user is told (failed-sync log + Dashboard banner), the flush
+       continues with the next entry. Record it in the 1.0.15 last-error
+       slot too, so the Settings detail line names the failing table. */
+    entry.status = 'failed';
+    entry.last_error = String((err && err.message) || err || '').slice(0, 300);
+    return idb.table('outbox').put(entry).then(function(){
+      logSyncEvent(entry, 'failed', entry.last_error);
+      saveLastSyncError(entry.table || entry.rpc || '', err);
+      if(entry.op === 'rpc' && entry.rpc === 'complete_sale') markSaleFailed(entry, entry.last_error);
+      if(entry.op === 'rpc' && (entry.rpc === 'record_stock_movement' || entry.rpc === 'transfer_stock' || entry.rpc === 'receive_purchase_order' || entry.rpc === 'reverse_movement')) markMovementFailed(entry, entry.last_error);
+      updateReservationCache();
+      return 'failed';
+    });
+  });
+}
+
+function flushUpsert(entry){
+  /* Cashiers may INSERT expenses but not UPDATE them (RLS): an expense
+     already pushed is never re-sent (the old watermark rule). */
+  if(entry.table === 'expenses' && !can('expenses_manage')){
+    const pushed = loadPushed();
+    if(pushed.expenses.indexOf(entry.row_id) >= 0) return Promise.resolve(null);
+  }
+  const rows = [entry.payload];
+  const send = entry.table === 'products' ? sbUpsertProductsReturn(rows) : sbUpsertReturn(entry.table, rows, entry.conflict || 'id');
+  return send.then(function(written){
+    const w = (written && written[0]) || null;
+    markRowSynced(entry.table, entry.row_id, w && w.updated_at);
+    if(entry.table === 'expenses'){
+      const pushed = loadPushed();
+      if(pushed.expenses.indexOf(entry.row_id) < 0){ pushed.expenses.push(entry.row_id); savePushed(pushed); }
+    }
+    return null;
+  });
+}
+
+function flushDelete(entry){
+  return sbRpc('sync_delete', { p_shop_id: activeShopId, p_branch_id: activeBranchId, p_table: entry.table, p_row_id: String(entry.row_id) });
+}
+
+function flushRpc(entry){
+  return sbRpc(entry.rpc, entry.payload || {}).then(function(res){
+    return applyRpcReply(entry, res);
+  });
+}
+
+/* The RPC's reply, applied to the local mirror. Dispatched by the
+   entry's kind; the per-kind appliers live in their domain files
+   (sales.js / inventory.js). */
+function applyRpcReply(entry, res){
+  if(entry.kind === 'sale') return applySaleSummary(entry, res);
+  if(entry.kind === 'movement') return applyMovementReply(entry, res);
+  if(entry.kind === 'reverse') return applyReverseReply(entry, res);
+  if(entry.kind === 'transfer') return applyTransferReply(entry, res);
+  if(entry.kind === 'receive') return applyReceiveReply(entry, res);
+  if(entry.kind === 'set_min_stock') return refreshBranchMinStock(entry.payload && entry.payload.p_product_id);
+  return Promise.resolve();
+}
+
+/* A failed sale is Failed, not lost: it stays in Orders with the reason
+   until the cashier retries (same idempotency key) or discards it. The
+   reservation releases automatically — the entry is no longer pending. */
+function markSaleFailed(entry, error){
+  const order = DB && DB.orders ? DB.orders.find(function(o){ return o.id === entry.localOrderId; }) : null;
+  if(!order) return;
+  order.status = 'Failed';
+  order.syncError = friendlySyncError(error);
+  save();
+  renderCurrent();
+}
+function markMovementFailed(entry, error){
+  const m = DB && DB.movements ? DB.movements.find(function(x){ return x.id === entry.localMovementId; }) : null;
+  if(!m) return;
+  m.syncStatus = 'failed';
+  m.syncError = friendlySyncError(error);
+  save();
+  renderCurrent();
+}
+/* A raw flush error ("rpc complete_sale 400 {...}") is never shown to a
+   Myanmar user — the mapped message is, with the server text in the log. */
+function friendlySyncError(error){
+  const fake = { message: error || '' };
+  try{ return mapRpcError(fake); }catch(e){ return t('sync.failed'); }
+}
+
+/* Mark one local row synced (flush success): clear _dirty, record the
+   server's updated_at as the new base, in memory and in the store. */
+function markRowSynced(table, rowId, updatedAt){
+  const meta = TABLE_META[table];
+  if(!meta) return;
+  if(table === 'app_settings'){
+    if(DB && DB.settings){ DB.settings._dirty = 0; if(updatedAt) DB.settings._base_updated_at = updatedAt; }
+    idb.table('app_settings').toArray().then(function(rows){
+      const row = rows[0]; if(!row) return;
+      row._dirty = 0; if(updatedAt) row._base_updated_at = updatedAt;
+      return idb.table('app_settings').put(row);
+    }).catch(function(){});
+    return;
+  }
+  const arr = DB ? DB[meta.arr] : null;
+  const row = arr ? arr.find(function(r){ return String(r.id) === String(rowId); }) : null;
+  if(row){ row._dirty = 0; if(updatedAt) row._base_updated_at = updatedAt; }
+  idb.table(table).get(rowId).then(function(stored){
+    if(!stored) return;
+    stored._dirty = 0; if(updatedAt) stored._base_updated_at = updatedAt;
+    return idb.table(table).put(stored);
+  }).catch(function(){});
+}
+
+/* ================= blocked (suspended member) ================= */
+/* A 403 on any flush call, or a membership resolution with no membership
+   for the shop, marks the shop's pending entries BLOCKED — not failed,
+   not deleted. They belong to the shop, not to the suspended user. If a
+   different, authorized member signs in on the same device, the flush
+   resumes under their session. */
+function markEntriesBlocked(){
+  if(!USE_IDB) return Promise.resolve();
+  return idb.table('outbox').where('status').equals('pending').toArray().then(function(entries){
+    return Promise.all((entries || []).map(function(e){ e.status = 'blocked'; return idb.table('outbox').put(e); }));
+  }).then(function(){
+    logSyncEvent(null, 'blocked', 'membership suspended or access removed');
+    return updateSyncCounts();
+  });
+}
+function unblockEntries(){
+  if(!USE_IDB) return Promise.resolve();
+  return idb.table('outbox').where('status').equals('blocked').toArray().then(function(entries){
+    return Promise.all((entries || []).map(function(e){ e.status = 'pending'; e.attempts = 0; return idb.table('outbox').put(e); }));
+  }).then(function(){ return updateSyncCounts(); });
+}
+
+/* ================= reset (restore / demo) ================= */
+/* Flushing a reset entry: purge the shop's tombstones first (otherwise
+   the re-pushed ids hit trg_no_resurrect), delete server rows of the
+   client-owned tables that are NOT in the restored set, then upsert the
+   restored rows. Server-owned tables (orders, movements, stock,
+   refunds) are NEVER touched — a restore / demo reset keeps the
+   server's sales history (Stage 4 decision). */
+function flushResetEntry(entry){
+  const reason = (entry.payload && entry.payload.reason) || 'restore';
+  return sbRpc('sync_purge_tombstones', { p_shop_id: activeShopId })
+    .then(function(){ return deleteStaleServerRows(); })
+    .then(function(){ return upsertLocalCatalogRows(); })
+    .then(function(){
+      clearPushed();
+      logSyncEvent(entry, 'ok', 'reset ' + reason);
+      return idb.table('outbox').delete(entry.seq);
+    });
+}
+
+const RESET_TABLES = ['products', 'customers', 'staff', 'expenses', 'suppliers', 'purchase_orders', 'purchase_order_items'];
+function deleteStaleServerRows(){
+  /* Server ids per client-owned table, minus the ids in the restored
+     local set: those rows are gone from the shop and must not come back
+     on the next pull. One GET per table (ids only), then a sync_delete
+     per stale row — resets are rare and explicit, so the request count
+     does not matter. */
+  let chain = Promise.resolve();
+  RESET_TABLES.forEach(function(table){
+    chain = chain.then(function(){
+      const meta = TABLE_META[table];
+      const localIds = {};
+      (DB[meta.arr] || []).forEach(function(r){ localIds[String(r.id)] = true; });
+      return fetchPagedJson(SB_URL + '/rest/v1/' + table + '?select=id&shop_id=eq.' + encodeURIComponent(activeShopId) + '&order=id')
+        .then(function(rows){
+          let inner = Promise.resolve();
+          (rows || []).forEach(function(r){
+            if(!localIds[String(r.id)]){
+              inner = inner.then(function(){ return sbRpc('sync_delete', { p_shop_id: activeShopId, p_branch_id: activeBranchId, p_table: table, p_row_id: String(r.id) }); });
+            }
+          });
+          return inner;
+        });
+    });
+  });
+  return chain;
+}
+function upsertLocalCatalogRows(){
+  /* Upsert the restored rows in chunks of 200. Rows are marked synced
+     (dirty cleared) once sent — the next pull fills _base_updated_at. */
+  let chain = Promise.resolve();
+  const tables = RESET_TABLES.concat(['app_settings']);
+  tables.forEach(function(table){
+    chain = chain.then(function(){
+      let payloads, ids;
+      if(table === 'app_settings'){
+        payloads = [toAppSettingsRow(DB)];
+        ids = [activeShopId];
+      } else {
+        const meta = TABLE_META[table];
+        const rows = DB[meta.arr] || [];
+        payloads = rows.map(function(r){ return meta.to(r); });
+        ids = rows.map(function(r){ return r.id; });
+      }
+      if(!payloads.length) return;
+      let inner = Promise.resolve();
+      for(let i = 0; i < payloads.length; i += 200){
+        const chunk = payloads.slice(i, i + 200);
+        inner = inner.then(function(){
+          const send = table === 'products' ? sbUpsertProducts(chunk) : sbUpsert(table, chunk, table === 'app_settings' ? 'shop_id' : 'id');
+          return send;
+        });
+      }
+      return inner.then(function(){
+        ids.forEach(function(id){ markRowSynced(table, id, null); });
+      });
+    });
+  });
+  return chain;
+}
+
+/* A reset supersedes every earlier pending change for the shop — the
+   dataset those entries describe no longer exists. They are removed
+   (with a log row each), except pending sales: money is never silently
+   dropped, and their orders survived the restore. */
+function dropSupersededEntries(resetEntry, entries){
+  const drop = entries.filter(function(e){ return e.seq !== resetEntry.seq && !(e.op === 'rpc' && e.rpc === 'complete_sale'); });
+  if(!drop.length) return Promise.resolve();
+  return idb.table('outbox').bulkDelete(drop.map(function(e){ return e.seq; })).then(function(){
+    drop.forEach(function(e){ logSyncEvent(e, 'superseded', 'superseded by shop reset'); });
+    return updateReservationCache();
+  });
 }
 
 function syncTime(){
@@ -167,57 +445,779 @@ function syncTime(){
   return String(d.getHours()).padStart(2,'0') + ':' + String(d.getMinutes()).padStart(2,'0');
 }
 
+/* ================= pull ================= */
+/* Server table -> local array + converters. `to` is the local->server
+   row builder (used by the reset flush and the dirty-row enqueue). */
+const TABLE_META = {
+  products: { arr: 'products', from: fromProductRow, to: toProductRow },
+  customers: { arr: 'customers', from: fromCustomerRow, to: toCustomerRow },
+  staff: { arr: 'staff', from: fromStaffRow, to: toStaffRow },
+  orders: { arr: 'orders', from: fromOrderRow, to: toOrderRow },
+  expenses: { arr: 'expenses', from: fromExpenseRow, to: toExpenseRow },
+  inventory_movements: { arr: 'movements', from: fromMovementRow, to: toMovementRow },
+  refunds: { arr: 'refunds', from: fromRefundRow, to: null },
+  refund_items: { arr: 'refundItems', from: fromRefundItemRow, to: null },
+  suppliers: { arr: 'suppliers', from: fromSupplierRow, to: toSupplierRow },
+  purchase_orders: { arr: 'purchaseOrders', from: fromPurchaseOrderRow, to: toPurchaseOrderRow },
+  purchase_order_items: { arr: 'purchaseOrderItems', from: fromPurchaseOrderItemRow, to: toPurchaseOrderItemRow },
+  app_settings: { arr: null, from: fromAppSettingsRow, to: toAppSettingsRow }
+};
+const SERVER_OWNED_ARR = { orders: true, inventory_movements: true, refunds: true, refund_items: true };
+
+function fromAppSettingsRow(r){
+  return { storeName: r.store_name || '', address: r.address || '', phone: r.phone || '', currency: r.currency || 'THB', lang: r.lang || 'my', taxRate: Number(r.tax_rate) || 0, receiptSize: r.receipt_size || '80mm', invoicePrefix: (r.invoice_prefix || '') };
+}
+
+function hasActiveMembership(){
+  const m = loadMembership();
+  return !!(m && m.shopId === activeShopId && m.role);
+}
+
+/* Cashiers read the products_public view, never the products table:
+   the view has no cost_price column, so nothing downstream can leak
+   it. The view carries shop_id, so the same shop filter applies. */
+function pullSource(table){
+  return (table === 'products' && !can('cost_prices')) ? 'products_public' : table;
+}
+
+/* One page of one table, keyset on (updated_at, id), 500 rows.
+   Prefer: count=exact gives the Content-Range total for the count
+   guard. Rows with a NULL updated_at sort first (nullsfirst) and page
+   with an (updated_at IS NULL, id > cursor) filter — a row is never
+   silently skipped because its timestamp is missing. */
+function pullTable(table, cursor){
+  let url = SB_URL + '/rest/v1/' + pullSource(table) + '?select=*&shop_id=eq.' + encodeURIComponent(activeShopId) + '&order=updated_at.asc.nullsfirst,id.asc&limit=' + PULL_PAGE;
+  if(cursor && cursor.ts == null && cursor.id){
+    url += '&or=(and(updated_at.is.null,id.gt.' + encodeURIComponent(cursor.id) + '),updated_at=not.is.null)';
+  } else if(cursor && cursor.ts){
+    url += '&or=(updated_at.gt.' + encodeURIComponent(cursor.ts) + ',and(updated_at.eq.' + encodeURIComponent(cursor.ts) + ',id.gt.' + encodeURIComponent(cursor.id) + '))';
+  }
+  return fetch(url, { headers: Object.assign(sbHeaders(false), { 'Prefer': 'count=exact' }) })
+    .then(function(r){
+      if(r.status === 401){ handleAuthError(401); throw new Error('sb 401'); }
+      if(r.status === 403){ handleAuthError(403); throw new Error('sb 403'); }
+      if(!r.ok) throw new Error('sb ' + r.status);
+      const range = r.headers.get('content-range') || '';
+      const total = (range.split('/')[1] || '').trim();
+      return r.json().then(function(rows){ return { rows: rows || [], total: (total === '' ? null : Number(total)) }; });
+    });
+}
+
+/* All pages of one table. The count guard (Content-Range total vs rows
+   actually received) fires a retry from the start; a second mismatch
+   falls back to offset paging so a keyset-hostile table still
+   converges, and if that also disagrees the pull is marked incomplete
+   (never silently truncated — audit C-3). */
+function pullTableAll(table, startCursor, retried){
+  const collected = [];
+  let total = null;
+  let cursor = startCursor || null;
+  function page(){
+    return pullTable(table, cursor).then(function(res){
+      if(total === null) total = res.total;
+      res.rows.forEach(function(r){ collected.push(r); });
+      if(res.rows.length){
+        const last = res.rows[res.rows.length - 1];
+        cursor = { ts: (last.updated_at == null ? null : last.updated_at), id: last.id };
+      }
+      if(res.rows.length < PULL_PAGE) return collected;
+      return page();
+    });
+  }
+  return page().then(function(){
+    if(total !== null && collected.length !== total && !retried){
+      return pullTableAll(table, startCursor, true);
+    }
+    if(total !== null && collected.length !== total){
+      return fetchPagedJson(SB_URL + '/rest/v1/' + pullSource(table) + '?select=*&shop_id=eq.' + encodeURIComponent(activeShopId) + '&order=updated_at.asc.nullsfirst,id.asc')
+        .then(function(rows){ return { rows: rows || [], total: total, incomplete: (rows || []).length !== total, cursor: cursor }; })
+        .catch(function(){ return { rows: collected, total: total, incomplete: true, cursor: cursor }; });
+    }
+    return { rows: collected, total: total, incomplete: false, cursor: cursor };
+  });
+}
+
+/* sync_table_count() cross-check, once per table per pull: the
+   Content-Range total and the count function must agree. A failing
+   cross-check itself never fails the pull. */
+function checkTableCount(table, receivedTotal){
+  if(receivedTotal === null) return Promise.resolve(true);
+  return sbRpc('sync_table_count', { p_shop_id: activeShopId, p_table: table }).then(function(n){
+    return Number(n) === receivedTotal;
+  }).catch(function(){ return true; });
+}
+
+/* Tombstones, keyset on (deleted_at, id), 500/page + count guard.
+   `since` is the last deleted_at already applied (delta) or null. */
+function pullTombstones(since){
+  const collected = [];
+  let total = null;
+  let cursor = since ? { ts: since, id: null } : null;
+  function page(){
+    let url = SB_URL + '/rest/v1/sync_tombstones?select=*&shop_id=eq.' + encodeURIComponent(activeShopId) + '&order=deleted_at.asc,id.asc&limit=' + PULL_PAGE;
+    if(cursor && cursor.ts){
+      url += cursor.id
+        ? '&or=(deleted_at.gt.' + encodeURIComponent(cursor.ts) + ',and(deleted_at.eq.' + encodeURIComponent(cursor.ts) + ',id.gt.' + encodeURIComponent(cursor.id) + '))'
+        : '&deleted_at.gt.' + encodeURIComponent(cursor.ts);
+    }
+    return fetch(url, { headers: Object.assign(sbHeaders(false), { 'Prefer': 'count=exact' }) })
+      .then(function(r){
+        if(r.status === 401){ handleAuthError(401); throw new Error('sb 401'); }
+        if(r.status === 403){ handleAuthError(403); throw new Error('sb 403'); }
+        if(!r.ok) throw new Error('sb ' + r.status);
+        const range = r.headers.get('content-range') || '';
+        const t = (range.split('/')[1] || '').trim();
+        if(total === null) total = (t === '' ? null : Number(t));
+        return r.json();
+      }).then(function(rows){
+        rows = rows || [];
+        rows.forEach(function(r){ collected.push(r); });
+        if(rows.length){
+          const last = rows[rows.length - 1];
+          cursor = { ts: last.deleted_at, id: last.id };
+        }
+        if(rows.length < PULL_PAGE) return collected;
+        return page();
+      });
+  }
+  return page().then(function(){ return { rows: collected, total: total, cursor: cursor }; });
+}
+
+function syncMetaGet(name){
+  return idb.sync_meta.get(name).then(function(r){ return r || null; });
+}
+function syncMetaPut(name, value){
+  const row = Object.assign({ name: name }, value);
+  return idb.sync_meta.put(row);
+}
+
+/* Two rows are the same change when every mapped field matches
+   (key-order normalised). Used so the first pull after the migration
+   does not flag a conflict for rows that are byte-identical to the
+   server — only real differences conflict. Local-only fields
+   (_dirty, _base_updated_at, photoPending) are excluded. */
+function rowsEqual(serverRow, localRow){
+  const keys = Object.keys(serverRow);
+  const a = {}, b = {};
+  /* Canonical "no value": null, undefined and '' are the same empty —
+     the from*Row mappers turn a server null into '' (supplierId,
+     photo, …) while a seed/migrated local row simply lacks the field.
+     Without this the first pull after the migration never clears the
+     seed rows' dirty flag and the flush re-sends them all (and a later
+     delta pull can then miss a row whose timestamp moved backwards). */
+  const norm = function(v){ return (v == null || v === '') ? null : v; };
+  keys.forEach(function(k){ a[k] = norm(serverRow[k]); b[k] = norm(localRow[k]); });
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+/* A lost conflict: the server version wins, the local version is kept
+   whole in the conflicts store + a sync_log row, so nothing is silently
+   destroyed — the user can open it in the failed-sync log and re-apply
+   the change by hand. Any queued upsert for the old version is marked
+   failed so the flush cannot resurrect it. */
+function preserveConflict(table, localRow, serverUpdatedAt){
+  const copy = JSON.parse(JSON.stringify(localRow));
+  delete copy._dirty; delete copy._base_updated_at;
+  idb.table('conflicts').add({ table: table, row_id: String(localRow.id), row: copy, server_updated_at: serverUpdatedAt || null, created_at: Date.now() }).catch(function(){});
+  logSyncEvent({ op: 'upsert', table: table, row_id: localRow.id }, 'conflict', 'server version kept; local version preserved');
+  idb.table('outbox').where('status').equals('pending').toArray().then(function(entries){
+    (entries || []).forEach(function(e){
+      if(e.op === 'upsert' && e.table === table && String(e.row_id) === String(localRow.id)){
+        e.status = 'failed';
+        e.last_error = 'conflict: server version kept';
+        idb.table('outbox').put(e).catch(function(){});
+      }
+    });
+  }).catch(function(){});
+}
+
+/* Merge one table's server rows into the local mirror.
+   Server-owned tables (orders, movements, refunds, refund items):
+   the server wins outright — local rows are replaced — EXCEPT local
+   Pending/Failed orders and pending/failed movements, which are
+   local-only work the server has never seen.
+   Catalog tables: per-row _base_updated_at + _dirty rule (design §6.1),
+   with the value comparison so identical rows never conflict.
+   A row arriving after its tombstone is dropped on arrival.
+   On a stale full pull, local catalog rows absent from the server are
+   dropped — except _dirty rows (unsynced local changes). */
+function mergeTable(table, serverRows, tombstoned, opts){
+  opts = opts || {};
+  const meta = TABLE_META[table];
+  if(table === 'app_settings'){
+    const sr = serverRows[0] || null;
+    if(!sr) return Promise.resolve();
+    return idb.table('app_settings').toArray().then(function(rows){
+      const local = rows.find(function(r){ return r.shopId === activeShopId; }) || rows[0] || null;
+      const incoming = fromAppSettingsRow(sr);
+      if(local && local._dirty){
+        const base = local._base_updated_at || null;
+        if(base && sr.updated_at && sr.updated_at > base && !rowsEqual(incoming, local)){
+          preserveConflict(table, local, sr.updated_at);
+        } else if(!rowsEqual(incoming, local)){
+          /* Only we changed it (or no base): keep the local settings;
+             the flush sends them. */
+          return;
+        }
+      }
+      const row = Object.assign({ shopId: activeShopId, _base_updated_at: sr.updated_at || null, _dirty: 0 }, incoming);
+      DB.settings = incoming;
+      DB.settings._dirty = 0;
+      if(sr.updated_at) DB.settings._base_updated_at = sr.updated_at;
+      return idb.table('app_settings').put(row);
+    });
+  }
+  const arr = DB[meta.arr] || [];
+  const storePuts = [];
+  const storeDeletes = [];
+  const incomingIds = {};
+  if(SERVER_OWNED_ARR[table]){
+    const incoming = [];
+    serverRows.forEach(function(sr){
+      if(tombstoned.has(table + ':' + sr.id)) return;
+      const row = meta.from(sr);
+      row._base_updated_at = sr.updated_at || null;
+      row._dirty = 0;
+      incoming.push(row);
+      incomingIds[String(row.id)] = true;
+    });
+    /* Local-only work the server has never seen survives the replace. */
+    const preserved = arr.filter(function(r){
+      if(table === 'orders') return r.status === 'Pending' || r.status === 'Failed';
+      if(table === 'inventory_movements') return r.syncStatus === 'pending' || r.syncStatus === 'failed';
+      return false;
+    });
+    preserved.forEach(function(r){ incomingIds[String(r.id)] = true; });
+    const merged = incoming.concat(preserved);
+    DB[meta.arr] = merged;
+    return idb.table(table).clear().then(function(){
+      return merged.length ? idb.table(table).bulkPut(merged) : null;
+    });
+  }
+  /* Catalog merge. */
+  serverRows.forEach(function(sr){
+    if(tombstoned.has(table + ':' + sr.id)) return;
+    const row = meta.from(sr);
+    incomingIds[String(row.id)] = true;
+    const local = arr.find(function(x){ return String(x.id) === String(row.id); });
+    if(!local){
+      row._base_updated_at = sr.updated_at || null;
+      row._dirty = 0;
+      arr.push(row);
+      storePuts.push(row);
+    } else if(!local._dirty){
+      const pending = (table === 'products' && local.photoPending) ? local.photoPending : null;
+      /* The server has no photo column (PHOTO_SUPPORTED false): its rows
+         never carry a photo, so a local URL the Storage upload produced
+         must survive the merge — otherwise the photo vanishes from the
+         product the moment the retry-without-photo flushes. */
+      const keepPhoto = table === 'products' && !PHOTO_SUPPORTED && !row.photo && local.photo;
+      Object.assign(local, row);
+      local._base_updated_at = sr.updated_at || null;
+      local._dirty = 0;
+      if(pending) local.photoPending = pending;
+      if(keepPhoto) local.photo = keepPhoto;
+      storePuts.push(local);
+    } else {
+      const base = local._base_updated_at || null;
+      if(!base || !sr.updated_at || sr.updated_at <= base || rowsEqual(row, local)){
+        /* Only we changed it, or the rows are identical: keep local;
+           the flush sends it (or it is already the server's value). */
+        if(rowsEqual(row, local)){ local._base_updated_at = sr.updated_at || null; local._dirty = 0; storePuts.push(local); }
+      } else {
+        preserveConflict(table, local, sr.updated_at);
+        const pending = (table === 'products' && local.photoPending) ? local.photoPending : null;
+        Object.assign(local, row);
+        local._base_updated_at = sr.updated_at || null;
+        local._dirty = 0;
+        if(pending) local.photoPending = pending;
+        storePuts.push(local);
+      }
+    }
+  });
+  if(opts.stale){
+    /* A device offline >90 days cannot trust its tombstones (purged):
+       rows absent from the server are gone — except unsynced local
+       changes, which the flush still owns. */
+    const kept = arr.filter(function(r){
+      if(incomingIds[String(r.id)]) return true;
+      if(r._dirty) return true;
+      storeDeletes.push(r.id);
+      return false;
+    });
+    DB[meta.arr] = kept;
+  }
+  const ops = [];
+  if(storePuts.length) ops.push(idb.table(table).bulkPut(storePuts));
+  if(storeDeletes.length) ops.push(idb.table(table).bulkDelete(storeDeletes));
+  return Promise.all(ops);
+}
+
+/* Apply pulled tombstones: delete the named local rows (stores + DB).
+   A row that arrives in the same pull after its tombstone is dropped
+   on arrival (mergeTable checks the same set). */
+function applyTombstones(tombRows){
+  if(!tombRows.length) return Promise.resolve();
+  const ops = [];
+  const byTable = {};
+  tombRows.forEach(function(t){
+    (byTable[t.table_name] = byTable[t.table_name] || []).push(String(t.row_id));
+    ops.push(idb.table('tombstones').put({ table: t.table_name, rowId: String(t.row_id), shopId: t.shop_id || activeShopId, branchId: t.branch_id || null, deletedAt: t.deleted_at, deletedBy: t.deleted_by || null }));
+  });
+  Object.keys(byTable).forEach(function(table){
+    const meta = TABLE_META[table];
+    if(!meta || !meta.arr) return;
+    const ids = byTable[table];
+    DB[meta.arr] = (DB[meta.arr] || []).filter(function(r){ return ids.indexOf(String(r.id)) < 0; });
+    ops.push(idb.table(table).bulkDelete(ids));
+  });
+  return Promise.all(ops);
+}
+
+/* The pull: tombstones first, then tables in dependency order. Delta
+   pulls start each table's cursor at the last sync; a stale device
+   (>90 days, or never synced) does a full pull and rebuilds. The pull
+   MERGES — it never replaces the local database. Resolves true when
+   every table pulled clean, false when any table failed (the merge for
+   the tables that did pull still stands; last_sync_at is not advanced).
+   A suspended member's pull returns RLS-empty rows: server-owned
+   replaces and the stale drop-absent are skipped unless the membership
+   is active, so an empty pull can never wipe local data. */
+function pullAll(opts){
+  opts = opts || {};
+  if(!USE_IDB || !authSession) return Promise.resolve(false);
+  setSyncStatus('syncing');
+  return ensureShop().then(function(shopId){
+    if(!shopId) throw new Error('no shop resolved');
+    return syncMetaGet('last_sync_at').then(function(last){
+      const lastAt = last ? last.at : null;
+      const stale = !lastAt || (Date.now() - lastAt > STALE_DAYS * 24 * 3600 * 1000);
+      const full = opts.full || stale;
+      const memberOk = hasActiveMembership();
+      return syncMetaGet('tombstone_cursor').then(function(tombCursor){
+        return pullTombstones(full ? null : (tombCursor ? tombCursor.ts : null)).then(function(tomb){
+          const tombstoned = new Set();
+          (tomb.rows || []).forEach(function(t){ tombstoned.add(t.table_name + ':' + t.row_id); });
+          return applyTombstones(tomb.rows || []).then(function(){
+            if(tomb.cursor) return syncMetaPut('tombstone_cursor', { ts: tomb.cursor.ts, id: tomb.cursor.id });
+            return null;
+          }).then(function(){
+            let chain = Promise.resolve(true);
+            let anyEmpty = true;
+            SB_TABLES.forEach(function(table){
+              chain = chain.then(function(okSoFar){
+                return syncMetaGet('cursor:' + table).then(function(cur){
+                  return pullTableAll(table, full ? null : (cur || null)).then(function(res){
+                    if(res.rows.length) anyEmpty = false;
+                    /* The sync_table_count cross-check only makes sense
+                       on a FULL pull: on a delta pull res.total is the
+                       number of changed rows, not the table size, so
+                       the two numbers must disagree — and must not be
+                       treated as a truncated pull. */
+                    return (full ? checkTableCount(table, res.total) : Promise.resolve(true)).then(function(countOk){
+                      if(res.incomplete || !countOk){
+                        syncIncomplete = true;
+                        logSyncEvent({ op: 'pull', table: table }, 'incomplete', 'count guard: received ' + res.rows.length + ' of ' + res.total);
+                      }
+                      /* Server-owned replace + stale drop-absent need a
+                         live membership: an RLS-empty pull (suspended)
+                         must never look like an empty shop. */
+                      const mergeOpts = { stale: stale && memberOk };
+                      if(SERVER_OWNED_ARR[table] && !memberOk && !res.rows.length){
+                        /* Skip the replace entirely — keep local rows. */
+                        return okSoFar;
+                      }
+                      return mergeTable(table, res.rows, tombstoned, mergeOpts).then(function(){
+                        if(res.cursor) return syncMetaPut('cursor:' + table, { ts: res.cursor.ts, id: res.cursor.id });
+                        return null;
+                      }).then(function(){ return okSoFar; });
+                    });
+                  });
+                }).catch(function(e){
+                  /* One table failing aborts the pull (the tables that
+                     already merged stay merged); last_sync_at is not
+                     advanced, so the next pull retries them. */
+                  if(e && (String(e.message || '').indexOf('401') >= 0 || String(e.message || '').indexOf('403') >= 0)) throw e;
+                  syncIncomplete = true;
+                  logSyncEvent({ op: 'pull', table: table }, 'failed', String((e && e.message) || e).slice(0, 200));
+                  throw e;
+                });
+              });
+            });
+            return chain.then(function(okSoFar){
+              lastPullEmpty = anyEmpty;
+              return okSoFar;
+            });
+          });
+        });
+      });
+    });
+  }).then(function(ok){
+    if(ok){
+      syncIncomplete = false;
+      return syncMetaPut('last_sync_at', { at: Date.now() }).then(function(){
+        lastSyncAt = Date.now();
+        renderCurrent();
+        return true;
+      });
+    }
+    return false;
+  }).catch(function(e){
+    console.warn('[sync] pull failed', e);
+    return false;
+  });
+}
+
+/* After the pull, rows that are dirty and have no pending upsert entry
+   yet get one — the migration marked every imported row _dirty, and the
+   first flush re-sends them as upserts. Runs after the pull so a row
+   that lost a conflict is not re-enqueued. */
+function enqueueDirtyRows(){
+  if(!USE_IDB) return Promise.resolve();
+  return idb.table('outbox').where('status').equals('pending').toArray().then(function(pending){
+    const hasUpsert = {};
+    (pending || []).forEach(function(e){ if(e.op === 'upsert') hasUpsert[e.table + ':' + e.row_id] = true; });
+    const adds = [];
+    const put = function(table, row, payload, conflict){
+      if(hasUpsert[table + ':' + row.id]) return;
+      adds.push({ shop_id: activeShopId || null, branch_id: activeBranchId || null, op: 'upsert', table: table, row_id: row.id, payload: payload, conflict: conflict || 'id', rpc: null, idempotency_key: null, status: 'pending', attempts: 0, last_error: '', last_attempt_at: null, created_at: Date.now() });
+    };
+    (DB.products || []).forEach(function(p){ if(p._dirty) put('products', p, toProductRow(p)); });
+    (DB.customers || []).forEach(function(c){ if(c._dirty) put('customers', c, toCustomerRow(c)); });
+    (DB.staff || []).forEach(function(m){ if(m._dirty) put('staff', m, toStaffRow(m)); });
+    (DB.expenses || []).forEach(function(e){ if(e._dirty) put('expenses', e, toExpenseRow(e)); });
+    (DB.suppliers || []).forEach(function(s){ if(s._dirty) put('suppliers', s, toSupplierRow(s)); });
+    (DB.purchaseOrders || []).forEach(function(po){ if(po._dirty) put('purchase_orders', po, toPurchaseOrderRow(po)); });
+    (DB.purchaseOrderItems || []).forEach(function(it){ if(it._dirty) put('purchase_order_items', it, toPurchaseOrderItemRow(it)); });
+    if(DB.settings && DB.settings._dirty){
+      adds.push({ shop_id: activeShopId || null, branch_id: activeBranchId || null, op: 'upsert', table: 'app_settings', row_id: activeShopId, payload: toAppSettingsRow(DB), conflict: 'shop_id', rpc: null, idempotency_key: null, status: 'pending', attempts: 0, last_error: '', last_attempt_at: null, created_at: Date.now() });
+    }
+    if(!adds.length) return;
+    return idb.table('outbox').bulkAdd(adds);
+  });
+}
+
+/* ================= status UI ================= */
+/* The status lives in three places: the Settings → Cloud sync panel,
+   the POS ⋯ menu first row, and the Dashboard banner (failed only).
+   setSyncStatus() updates all three. */
+function computeStatus(){
+  if(syncCounts.blocked > 0) return 'blocked';
+  if(syncCounts.reset > 0) return 'restorePending';
+  if(syncCounts.failed > 0) return 'failed';
+  if(syncIncomplete) return 'incomplete';
+  if(!navigator.onLine) return 'offline';
+  if(syncCounts.pending > 0) return 'pending';
+  return 'ok';
+}
+function syncStatusText(state){
+  if(state === 'syncing') return t('sync.syncing');
+  if(state === 'ok') return t('sync.synced', { time: syncTime() });
+  if(state === 'offline') return t('sync.offline');
+  if(state === 'pending') return t('sync.pending', { n: syncCounts.pending });
+  if(state === 'failed') return t('sync.failed');
+  if(state === 'blocked') return t('sync.blocked', { n: syncCounts.blocked });
+  if(state === 'restorePending') return t('sync.restorePending');
+  if(state === 'incomplete') return t('sync.incomplete');
+  return t('sync.offline');
+}
 function setSyncStatus(state){
   syncState = state;
   const el = document.getElementById('syncStatus');
-  if(!el) return;
-  if(state === 'syncing') el.textContent = t('sync.syncing');
-  else if(state === 'ok') el.textContent = t('sync.synced', {time: syncTime()});
-  else if(state === 'offline') el.textContent = t('sync.offline');
-  else el.textContent = t('sync.failed');
+  if(el) el.textContent = syncStatusText(state);
+  const line = document.getElementById('posSyncLine');
+  if(line){
+    const txt = line.querySelector('.sync-line-text');
+    if(txt) txt.textContent = syncStatusText(state);
+    line.classList.toggle('is-fail', state === 'failed' || state === 'blocked');
+  }
+  updateSyncPanel();
+  updateSyncBanner();
   updateSyncErrorDetail();
+}
+function updateSyncCounts(){
+  if(!USE_IDB) return Promise.resolve(syncCounts);
+  return idb.table('outbox').toArray().then(function(entries){
+    const c = { pending: 0, failed: 0, blocked: 0, reset: 0 };
+    (entries || []).forEach(function(e){
+      if(e.status === 'pending') c.pending++;
+      else if(e.status === 'failed') c.failed++;
+      else if(e.status === 'blocked') c.blocked++;
+      if(e.op === 'reset' && e.status === 'pending') c.reset++;
+    });
+    syncCounts = c;
+    updateSyncPanel();
+    updateSyncBanner();
+    return c;
+  }).catch(function(){ return syncCounts; });
+}
+function updateSyncPanel(){
+  const last = document.getElementById('syncLastSync');
+  if(last) last.textContent = t('sync.lastSync', { time: lastSyncAt ? new Date(lastSyncAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '—' });
+  const pend = document.getElementById('syncPendingCount');
+  if(pend) pend.textContent = t('sync.pending', { n: syncCounts.pending });
+  const fail = document.getElementById('syncFailedCount');
+  if(fail) fail.textContent = String(syncCounts.failed);
+  const viewBtn = document.getElementById('viewFailedBtn');
+  if(viewBtn) viewBtn.classList.toggle('hidden', syncCounts.failed === 0);
+}
+function updateSyncBanner(){
+  const banner = document.getElementById('syncBanner');
+  if(!banner) return;
+  banner.onclick = openFailedSyncLog;
+  if(syncCounts.failed > 0){
+    banner.classList.remove('hidden');
+    const txt = banner.querySelector('.sync-banner-text');
+    if(txt) txt.textContent = t('sync.failedBanner', { n: syncCounts.failed });
+  } else {
+    banner.classList.add('hidden');
+  }
+}
+
+/* ================= failed-sync log ================= */
+/* Settings → Cloud sync → View failed syncs (and the Dashboard banner):
+   one row per failed entry with Retry / Discard, plus conflict rows
+   ("server version kept") with View my version. Discard confirms
+   explicitly and writes an audit_logs row — never a silent discard. */
+function openFailedSyncLog(){
+  if(!USE_IDB) return;
+  Promise.all([
+    idb.table('outbox').where('status').equals('failed').sortBy('seq'),
+    idb.table('sync_log').orderBy('id').reverse().limit(50).toArray()
+  ]).then(function(res){
+    const failed = res[0] || [];
+    const logs = res[1] || [];
+    const conflicts = logs.filter(function(l){ return l.status === 'conflict'; });
+    const rows = failed.map(function(e){
+      const label = e.op === 'rpc' ? (e.rpc || 'rpc') : (e.table || e.op);
+      const detail = (e.last_error || '').replace(/^rpc \S+ \d{3}\s*/, '').slice(0, 160);
+      return '<div class="list-row"><div class="grow"><strong>' + esc(label) + '</strong><small>' + esc(detail || t('sync.failed')) + '</small></div>' +
+        '<button class="btn" type="button" data-retry-entry="' + e.seq + '">' + esc(t('sync.retry')) + '</button>' +
+        '<button class="btn danger" type="button" data-discard-entry="' + e.seq + '">' + esc(t('sync.discard')) + '</button></div>';
+    }).join('');
+    const conflictRows = conflicts.map(function(l){
+      return '<div class="list-row"><div class="grow"><strong>' + esc(t('sync.conflictTitle')) + '</strong><small>' + esc((l.table || '') + ' · ' + (l.error || '')) + '</small></div>' +
+        '<button class="btn" type="button" data-view-conflict="' + l.id + '">' + esc(t('sync.viewMyVersion')) + '</button></div>';
+    }).join('');
+    openModal(
+      '<header><h2>' + esc(t('sync.failedLogTitle')) + '</h2><button class="btn icon-btn" type="button" data-close>✕</button></header>' +
+      (failed.length || conflicts.length
+        ? (rows + conflictRows)
+        : '<p class="muted">' + esc(t('sync.noFailed')) + '</p>')
+    );
+    document.querySelectorAll('[data-retry-entry]').forEach(function(b){
+      b.addEventListener('click', function(){ retryFailedEntry(Number(b.dataset.retryEntry)); });
+    });
+    document.querySelectorAll('[data-discard-entry]').forEach(function(b){
+      b.addEventListener('click', function(){ discardFailedEntry(Number(b.dataset.discardEntry)); });
+    });
+    document.querySelectorAll('[data-view-conflict]').forEach(function(b){
+      b.addEventListener('click', function(){ viewConflict(Number(b.dataset.viewConflict)); });
+    });
+  });
+}
+function retryFailedEntry(seq){
+  if(!USE_IDB) return;
+  idb.table('outbox').get(seq).then(function(e){
+    if(!e) return;
+    e.status = 'pending';
+    e.attempts = 0;
+    e.last_error = '';
+    /* A failed sale goes back to Pending while the retry runs. */
+    if(e.op === 'rpc' && e.rpc === 'complete_sale' && e.localOrderId){
+      const order = DB.orders.find(function(o){ return o.id === e.localOrderId; });
+      if(order){ order.status = 'Pending'; delete order.syncError; }
+    }
+    if(e.op === 'rpc' && e.localMovementId){
+      const m = DB.movements.find(function(x){ return x.id === e.localMovementId; });
+      if(m){ m.syncStatus = 'pending'; delete m.syncError; }
+    }
+    return idb.table('outbox').put(e).then(function(){
+      save();
+      closeModal();
+      updateSyncCounts().then(function(){ setSyncStatus(computeStatus()); });
+      scheduleFlush();
+      renderCurrent();
+    });
+  });
+}
+function discardFailedEntry(seq){
+  if(!USE_IDB) return;
+  idb.table('outbox').get(seq).then(function(e){
+    if(!e) return;
+    openModal(
+      '<header><h2>' + esc(t('sync.discard')) + '</h2><button class="btn icon-btn" type="button" data-close>✕</button></header>' +
+      '<p>' + esc(t('sync.discardConfirm')) + '</p>' +
+      '<div class="form-actions"><button class="btn" type="button" data-close>' + esc(t('common.cancel')) + '</button>' +
+      '<button class="btn danger" type="button" id="confirmDiscardBtn">' + esc(t('sync.discard')) + '</button></div>'
+    );
+    document.getElementById('confirmDiscardBtn').addEventListener('click', function(){
+      closeModal();
+      discardEntryNow(e);
+    });
+  });
+}
+function discardEntryNow(e){
+  const cleanup = [];
+  if(e.op === 'rpc' && e.rpc === 'complete_sale' && e.localOrderId){
+    /* A discarded sale is gone from Orders (checklist §3.5). */
+    DB.orders = DB.orders.filter(function(o){ return o.id !== e.localOrderId; });
+    cleanup.push(idb.table('orders').delete(e.localOrderId));
+  } else if(e.op === 'upsert'){
+    /* Discarding an edit abandons it: clear _dirty so the next pull
+       takes the server's version instead of keeping a stale local one. */
+    const meta = TABLE_META[e.table];
+    if(meta && meta.arr){
+      const row = DB[meta.arr].find(function(r){ return String(r.id) === String(e.row_id); });
+      if(row) row._dirty = 0;
+      cleanup.push(idb.table(e.table).get(e.row_id).then(function(stored){
+        if(!stored) return;
+        stored._dirty = 0;
+        return idb.table(e.table).put(stored);
+      }));
+    }
+  }
+  /* A discarded delete stays deleted locally; the next pull resurrects
+     the row from the server — that is what "discard the delete" means. */
+  Promise.all(cleanup).then(function(){
+    return idb.table('outbox').delete(e.seq);
+  }).then(function(){
+    logSyncEvent(e, 'discarded', 'discarded by user');
+    auditDiscard(e);
+    updateReservationCache();
+    save();
+    updateSyncCounts().then(function(){ setSyncStatus(computeStatus()); });
+    renderCurrent();
+    toast(t('sync.entryDiscarded'));
+  });
+}
+/* The discard itself is on the record (design §8.2): an audit_logs row.
+   Best effort — a failed insert never blocks the discard. */
+function auditDiscard(entry){
+  if(!authSession || !activeShopId) return Promise.resolve();
+  return fetch(SB_URL + '/rest/v1/audit_logs', {
+    method: 'POST',
+    headers: Object.assign(sbHeaders(true), { 'Prefer': 'return=minimal' }),
+    body: JSON.stringify({ shop_id: activeShopId, actor_id: authUid(), action: 'outbox_entry_discarded', entity: (entry.table || entry.rpc || 'outbox'), details: { op: entry.op, table: entry.table || null, rpc: entry.rpc || null, row_id: entry.row_id || entry.localOrderId || null, error: entry.last_error || null } })
+  }).catch(function(){});
+}
+function viewConflict(logId){
+  if(!USE_IDB) return;
+  idb.table('sync_log').get(logId).then(function(l){
+    if(!l) return;
+    return idb.table('conflicts').where('table').equals(l.table || '').toArray().then(function(rows){
+      const c = (rows || [])[rows.length - 1];
+      openModal(
+        '<header><h2>' + esc(t('sync.conflictTitle')) + '</h2><button class="btn icon-btn" type="button" data-close>✕</button></header>' +
+        '<p class="muted">' + esc(t('sync.conflictDetail')) + '</p>' +
+        (c ? '<pre style="white-space:pre-wrap;word-break:break-word;font-size:12px">' + esc(JSON.stringify(c.row, null, 2)) + '</pre>' : '<p class="muted">' + esc(t('sync.noFailed')) + '</p>')
+      );
+    });
+  });
+}
+
+/* ================= initial sync / manual sync ================= */
+function maybeRekeyForEmptyCloud(){
+  /* A genuinely empty cloud + local data that is not this shop's own
+     synced data (a new shop starting from the demo seed): give every
+     local row a fresh id first, or two shops would INSERT the same demo
+     ids and collide on the primary key. The pending outbox entries are
+     remapped to the new ids with them. */
+  if(!lastPullEmpty) return Promise.resolve();
+  if(loadOwner() && !discardForeignLocalDone) return Promise.resolve();
+  const map = rekeyLocalDb();
+  if(!map || !Object.keys(map).length) return Promise.resolve();
+  return idbPutAll().then(function(){ return remapOutboxIds(map); });
+}
+let discardForeignLocalDone = false;
+
+/* Remap every id reference inside the pending outbox entries after a
+   rekey: upsert/delete row ids and payloads, rpc arguments (product,
+   customer, movement, PO ids) and the local order/movement links. The
+   walk replaces any string value that is an old id — ids are unique,
+   so a matching string is a reference to that row. */
+function remapOutboxIds(map){
+  if(!USE_IDB) return Promise.resolve();
+  return idb.table('outbox').toArray().then(function(entries){
+    const remapValue = function(v){
+      if(typeof v === 'string' && map[v]) return map[v];
+      if(Array.isArray(v)) return v.map(remapValue);
+      if(v && typeof v === 'object'){
+        const out = {};
+        Object.keys(v).forEach(function(k){ out[k] = remapValue(v[k]); });
+        return out;
+      }
+      return v;
+    };
+    const updates = [];
+    (entries || []).forEach(function(e){
+      let changed = false;
+      if(e.row_id && map[String(e.row_id)]){ e.row_id = map[String(e.row_id)]; changed = true; }
+      if(e.localOrderId && map[e.localOrderId]){ e.localOrderId = map[e.localOrderId]; changed = true; }
+      if(e.localMovementId && map[e.localMovementId]){ e.localMovementId = map[e.localMovementId]; changed = true; }
+      if(e.payload){
+        const p2 = remapValue(e.payload);
+        if(JSON.stringify(p2) !== JSON.stringify(e.payload)){ e.payload = p2; changed = true; }
+      }
+      if(changed) updates.push(idb.table('outbox').put(e));
+    });
+    return Promise.all(updates);
+  });
+}
+
+/* After the first successful post-migration sync (pull + flush both
+   green), the .bak rollback copy is deleted to free localStorage. */
+function deleteMigrationBackupIfSynced(pulled, flushed){
+  if(!pulled || !flushed) return;
+  try{
+    if(localStorage.getItem(KEY + '.bak')) localStorage.removeItem(KEY + '.bak');
+  }catch(e){}
 }
 
 function initialSync(){
   if(!authSession) return;
   setSyncStatus('syncing');
-  pullCloud().then(function(cloud){
-    if(cloudHasRows(cloud)){
-      DB = cloudToLocal(cloud);
-      persistLocal();
-      saveOwner(authUid());
-      saveLocalShopId(activeShopId);
-      cloudReady = true;
-      flushPendingPush();
-      setSyncStatus('ok');
+  /* A different shop on this device discards the old shop's local data
+     (with a JSON safety copy of its pending outbox first). */
+  discardForeignLocal().then(function(foreign){
+    discardForeignLocalDone = foreign;
+    return pullAll();
+  }).then(function(pulled){
+    if(!pulled) setSyncStatus('offline');
+    /* The pull succeeded: this device's local data now belongs to this
+       shop and this user — record it, or the next open would rekey the
+       rows again as "not this shop's" (maybeRekeyForEmptyCloud). */
+    if(pulled){ saveOwner(authUid()); saveLocalShopId(activeShopId); }
+    /* A suspended member's entries go blocked, not flushed — but only
+       when the pull SUCCEEDED: a failed pull (offline) proves nothing
+       about the membership, and blocking then would strand every
+       pending sale until a later Sync now unblocked it. */
+    const blockP = (pulled && !hasActiveMembership()) ? markEntriesBlocked() : unblockEntries();
+    return blockP.then(function(){
+      return maybeRekeyForEmptyCloud();
+    }).then(function(){
+      return enqueueDirtyRows();
+    }).then(function(){
+      return flushOutbox({ pullAfter: false });
+    }).then(function(flushed){
+      deleteMigrationBackupIfSynced(pulled, flushed);
+      if(pulled) setSyncStatus(computeStatus());
       applyLang();
       retryPendingPhotos();
-    } else {
-      const foreign = discardForeignLocal();
-      if(foreign || !loadOwner()) rekeyLocalDb();
-      persistLocal();
-      saveLocalShopId(activeShopId);
-      cloudReady = true;
-      pushPending = false; /* the direct push below uploads everything, pending included */
-      pushCloud();
-      retryPendingPhotos();
-    }
+      return updateSyncCounts();
+    });
   }).catch(function(){
-    if(discardForeignLocal()){ rekeyLocalDb(); persistLocal(); }
-    cloudReady = true;
-    flushPendingPush();
     setSyncStatus('offline');
     retryPendingPhotos();
   });
 }
 
 /* Manual "Sync now" (Settings → Cloud sync, 1.0.14): retry the sync on
-   demand instead of waiting for the next change. Order matters — PUSH
-   local changes first, then PULL. If the push fails, the pull is skipped:
-   pulling would replace local data with the cloud and discard unsynced
-   local edits (audit C-1). A stale token is refreshed first; if the
-   refresh fails the session is dead and the user must sign in again. */
-let manualSyncing = false;
+   demand instead of waiting for the next change. Order matters — FLUSH
+   local changes first, then PULL. The pull merges (it never replaces
+   local data), so a failed flush no longer has to skip it. A stale
+   token is refreshed first; if the refresh fails the session is dead
+   and the user must sign in again. */
 function manualSync(){
   if(manualSyncing) return;
   if(!authSession){ toast(t('login.pwSessionExpired')); return; }
@@ -230,29 +1230,21 @@ function manualSync(){
     if(btn) btn.disabled = false;
   };
   const go = function(){
-    pushCloud().then(function(ok){
-      if(!ok){ setSyncStatus('fail'); done(); return; }
-      pushPending = false;
-      return pullCloud().then(function(cloud){
-        if(cloudHasRows(cloud)){
-          DB = cloudToLocal(cloud);
-          persistLocal();
-          saveOwner(authUid());
-          saveLocalShopId(activeShopId);
-        }
-        cloudReady = true;
-        setSyncStatus('ok');
-        applyLang();
-        retryPendingPhotos();
-        done();
-      }).catch(function(){
-        /* Push went through, so local data is safe on the cloud; only
-           the pull failed — it retries on the next change. */
-        cloudReady = true;
-        setSyncStatus('fail');
-        done();
-      });
-    }).catch(function(){ setSyncStatus('fail'); done(); });
+    /* A reactivated member's blocked entries resume here too — not only
+       on the next open (initialSync): the membership is live now, so
+       unblock first, then flush. */
+    const unblockP = hasActiveMembership() ? unblockEntries() : Promise.resolve();
+    unblockP.then(function(){
+      return flushOutbox({ pullAfter: false });
+    }).then(function(){
+      return pullAll();
+    }).then(function(ok){
+      setSyncStatus(ok ? computeStatus() : 'offline');
+      applyLang();
+      retryPendingPhotos();
+      updateSyncCounts();
+      done();
+    }).catch(function(){ setSyncStatus('failed'); done(); });
   };
   if(!authValid(authSession)){
     authRefresh().then(function(s){
@@ -272,15 +1264,38 @@ function manualSync(){
     go();
   }
 }
-/* Wipe this shop's cloud data through the audited wipe_shop_data() RPC
-   (owner/admin only, keeps the shop shell + audit log) — the old
-   client-side DELETE-every-table wipe is gone. The RPC does NOT delete
-   Storage photos, so the app deletes this shop's photo objects first
-   (best effort, never blocking the wipe). */
-function wipeShopData(){
-  if(!authSession || !activeShopId) return Promise.reject(new Error('no shop'));
-  const deletes = (DB.products || []).filter(function(p){ return p.photo; }).map(function(p){ return sbStorageDelete(photoPathFromUrl(p.photo)); });
-  return Promise.all(deletes.map(function(pr){ return pr.catch(function(){}); })).then(function(){
-    return sbRpc('wipe_shop_data', { p_shop_id: activeShopId });
-  });
-}
+
+/* ================= online / pagehide ================= */
+/* The flush runs on open (after the pull), on `online`, on change
+   (debounced 800 ms) and on manual Sync now — plus a 60-second timer
+   while any entry is pending and the device is online. */
+window.addEventListener('online', function(){
+  if(USE_IDB && authSession) flushOutbox();
+});
+setInterval(function(){
+  if(!USE_IDB || !authSession || !navigator.onLine) return;
+  idb.table('outbox').where('status').equals('pending').count().then(function(n){
+    if(n > 0) flushOutbox();
+  }).catch(function(){});
+}, 60000);
+/* Closing the app: one best-effort keepalive attempt for the next
+   pending entry. One entry only — there is no batch endpoint and a full
+   flush cannot run in a closing page. The entry stays queued if the
+   attempt fails (the idempotency key makes a later retry safe). */
+window.addEventListener('pagehide', function(){
+  if(!USE_IDB || !authSession) return;
+  idb.table('outbox').where('status').equals('pending').sortBy('seq').then(function(entries){
+    const e = (entries || [])[0];
+    if(!e || e.op === 'reset') return;
+    let req = null;
+    if(e.op === 'upsert'){
+      req = { url: SB_URL + '/rest/v1/' + e.table + '?on_conflict=' + encodeURIComponent(e.conflict || 'id'), body: JSON.stringify([e.payload]) };
+    } else if(e.op === 'rpc'){
+      req = { url: SB_URL + '/rest/v1/rpc/' + e.rpc, body: JSON.stringify(e.payload || {}) };
+    } else if(e.op === 'delete'){
+      req = { url: SB_URL + '/rest/v1/rpc/sync_delete', body: JSON.stringify({ p_shop_id: activeShopId, p_branch_id: activeBranchId, p_table: e.table, p_row_id: String(e.row_id) }) };
+    }
+    if(!req) return;
+    try{ fetch(req.url, { method: 'POST', headers: sbHeaders(true), body: req.body, keepalive: true }).catch(function(){}); }catch(err){}
+  }).catch(function(){});
+});

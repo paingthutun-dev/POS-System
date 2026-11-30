@@ -30,16 +30,25 @@ function saveLocalShopId(id){ try{ if(id) localStorage.setItem(LOCAL_SHOP_KEY, i
 let shopMembersCache = [];
 let shopBranchesCache = [];
 let shopDirectoryLoading = false;
+let shopDirectoryPromise = null;
 function refreshShopDirectory(){
-  if(!authSession || !activeShopId || !can('staff_manage') || shopDirectoryLoading) return Promise.resolve();
+  /* Managers need the branches too (transfer + branch switcher), so
+     the directory loads for staff_manage OR stock_manage; the
+     MEMBERS list stays staff-only. While a refresh is in flight,
+     return the in-flight promise (1.0.20) — the old code returned an
+     already-resolved one, so callers re-rendered before the fetch
+     landed and the list stayed stale. */
+  if(!authSession || !activeShopId || (!can('staff_manage') && !can('stock_manage'))) return Promise.resolve();
+  if(shopDirectoryLoading) return shopDirectoryPromise;
   shopDirectoryLoading = true;
   const h = sbHeaders(false);
-  return Promise.all([
-    fetch(SB_URL + '/rest/v1/shop_members?select=user_id,role,branch_id,active&shop_id=eq.' + encodeURIComponent(activeShopId), { headers: h })
-      .then(function(r){ if(!r.ok) throw new Error('shop_members ' + r.status); return r.json(); }),
-    fetch(SB_URL + '/rest/v1/branches?select=id,name,code&shop_id=eq.' + encodeURIComponent(activeShopId) + '&order=name', { headers: h })
-      .then(function(r){ if(!r.ok) throw new Error('branches ' + r.status); return r.json(); })
-  ]).then(function(res){
+  const membersFetch = can('staff_manage')
+    ? fetch(SB_URL + '/rest/v1/shop_members?select=user_id,role,branch_id,active&shop_id=eq.' + encodeURIComponent(activeShopId), { headers: h })
+      .then(function(r){ if(!r.ok) throw new Error('shop_members ' + r.status); return r.json(); })
+    : Promise.resolve([]);
+  const branchesFetch = fetch(SB_URL + '/rest/v1/branches?select=id,name,code&shop_id=eq.' + encodeURIComponent(activeShopId) + '&order=name', { headers: h })
+    .then(function(r){ if(!r.ok) throw new Error('branches ' + r.status); return r.json(); });
+  shopDirectoryPromise = Promise.all([membersFetch, branchesFetch]).then(function(res){
     shopMembersCache = res[0] || [];
     shopBranchesCache = res[1] || [];
   }).catch(function(e){
@@ -48,6 +57,7 @@ function refreshShopDirectory(){
        it never loads. The warning is the record, not a silent swallow. */
     console.warn('shop directory refresh failed', e);
   }).then(function(){ shopDirectoryLoading = false; });
+  return shopDirectoryPromise;
 }
 /* Shared device guard: if this device's local data belongs to a DIFFERENT
    shop than the one now signed in, discard it and start from the demo seed —
@@ -77,16 +87,52 @@ function rekeyLocalDb(){
     m.id = fresh('m', m.id);
     if(m.productId && map[m.productId]) m.productId = map[m.productId];
   });
+  /* Stage 5b: the caller remaps the pending outbox entries with this map
+     (remapOutboxIds) so a queued sale still references the right rows. */
+  return map;
 }
 
+/* Shared-device guard (Stage 5b): before discarding another shop's
+   local data, download a JSON safety copy of its pending outbox (audit
+   H-6 — the old code silently destroyed unsynced edits), then replace
+   the local database with the demo seed in memory AND in the stores,
+   clear the old shop's outbox / tombstones / sync cursors, and update
+   the saved owner/shop. Returns a promise of true when data was
+   discarded, false when the local data already belonged to this shop. */
 function discardForeignLocal(){
   const lastOwner = loadOwner();
   const u = authUid();
-  if(lastOwner && u && lastOwner !== u){ DB = seedData(); persistLocal(); return true; }
-  /* Same user, different shop: the local rows belong to another shop. */
   const lastShop = loadLocalShopId();
-  if(lastShop && activeShopId && lastShop !== activeShopId){ DB = seedData(); persistLocal(); return true; }
-  return false;
+  const foreign = (lastOwner && u && lastOwner !== u) || (lastShop && activeShopId && lastShop !== activeShopId);
+  if(!foreign) return Promise.resolve(false);
+  const saveSafetyCopy = function(){
+    if(!USE_IDB) return Promise.resolve(0);
+    return idb.table('outbox').toArray().then(function(entries){
+      const pending = (entries || []).filter(function(e){ return e.status === 'pending' || e.status === 'failed'; });
+      if(!pending.length) return 0;
+      downloadJson('pos-outbox-safety-' + new Date().toISOString().slice(0, 10) + '.json', { app: 'pos-html', version: 1, exportedAt: new Date().toISOString(), shopId: lastShop || null, entries: pending });
+      return pending.length;
+    }).catch(function(){ return 0; });
+  };
+  return saveSafetyCopy().then(function(n){
+    if(n > 0) toast(t('sync.foreignShopSaved', { n: n }));
+    DB = seedData();
+    persistLocal();
+    saveOwner(u);
+    saveLocalShopId(activeShopId);
+    if(!USE_IDB) return true;
+    return idb.transaction('rw', idb.tables, function(){
+      return Promise.all([
+        idb.table('outbox').clear(),
+        idb.table('tombstones').clear(),
+        /* Sync cursors belong to the old shop — clear them, but KEEP the
+           'migration' row, or the next open would re-run the migration. */
+        idb.table('sync_meta').where('name').notEqual('migration').delete(),
+        idb.table('sync_log').clear(),
+        idb.table('conflicts').clear()
+      ]);
+    }).then(function(){ return idbPutAll(DB); }).then(function(){ return true; }).catch(function(){ return true; });
+  });
 }
 
 /* ================= Supabase Auth (plain fetch, no libraries) ================= */
@@ -257,20 +303,26 @@ function mapRpcError(e){
 }
 /* 401 → the session is dead: clear it and send the user back to sign-in
    with the expiry message (never silently stay in the app). 403 → the
-   role may not do that: a toast, never a re-login. Shown once per
-   sign-in so a 7-table pull cannot toast seven times. */
-let authErrorShown = false;
+   role may not do that: a toast, never a re-login. The two statuses
+   have SEPARATE once-per-sign-in flags (1.0.20): one flag let a prior
+   403 swallow a later 401, so the app could run forever on a dead
+   token. A 401 always clears auth, even after a 403. */
+let authError401Shown = false;
+let authError403Shown = false;
+let authRedirectAt = 0; /* when the last 401 sent the user to login — toasts in the seconds after are the redirect's own noise, not news (L15) */
 function handleAuthError(status){
-  if(authErrorShown) return;
   if(status === 401){
-    authErrorShown = true;
+    if(authError401Shown) return;
+    authError401Shown = true;
+    authRedirectAt = Date.now();
     clearAuth();
     activeShopId = null; activeBranchId = null; membershipResolvePromise = null;
     clearMembership();
     showLoginScreen();
     showLoginExpired();
   } else if(status === 403){
-    authErrorShown = true;
+    if(authError403Shown) return;
+    authError403Shown = true;
     toast(t('auth.notAllowed'));
   }
 }
@@ -390,7 +442,8 @@ function showDeactivated(){
 }
 
 function enterApp(){
-  authErrorShown = false;
+  authError401Shown = false;
+  authError403Shown = false;
   document.body.classList.remove('logged-out');
   document.getElementById('loginScreen').classList.add('hidden');
   updateAuthUI();
@@ -408,7 +461,7 @@ function enterApp(){
     applyRoleUI();
     initialSync();
     upsertProfile();
-    if(can('staff_manage')) refreshShopDirectory();
+    if(can('staff_manage') || can('stock_manage')) refreshShopDirectory();
   });
   drawerReconnect().then(function(){ renderHardware(); });
 }
@@ -483,6 +536,16 @@ function doResolveMembership(){
         return resolveStaffAndBranch(pick, memberships).then(function(){ return { status:'ok', memberships: memberships, needsPick: false }; });
       });
   }).catch(function(){
+    /* Offline (or server error): the cached membership is the best
+       available truth — restore the active shop from it so the app
+       keeps working locally (and pending outbox entries are NOT
+       treated as suspended at open). The status stays 'failed', so
+       the resolve is re-tried on the next open / Sync now. */
+    const cached = loadMembership();
+    if(cached && cached.uid === u && cached.shopId){
+      activeShopId = cached.shopId;
+      activeBranchId = cached.branchId || null;
+    }
     return { status:'failed', memberships: [] };
   });
 }
@@ -617,13 +680,16 @@ function switchShop(shopId){
   cart = [];
   activeShopId = null; activeBranchId = null; membershipResolvePromise = null;
   resolveStaffAndBranch(pick, m.shops).then(function(){
-    discardForeignLocal();
+    /* The guard is async now (safety copy + store wipe) — the new
+       shop's sync starts only after it finishes. */
+    return discardForeignLocal();
+  }).then(function(){
     clearPushed();
     saveLocalShopId(activeShopId);
     applyRoleUI();
     showView(landingView());
     initialSync();
-    if(can('staff_manage')) refreshShopDirectory();
+    if(can('staff_manage') || can('stock_manage')) refreshShopDirectory();
   });
 }
 
@@ -640,11 +706,15 @@ function switchBranch(branchId){
   closeModal();
   cart = [];
   applyRoleUI();
-  pullCloud().then(function(cloud){
-    DB = cloudToLocal(cloud);
-    persistLocal();
+  /* Push pending local edits first (1.0.20): the pull below merges the
+     server rows, so an edit made a moment ago must reach the server
+     before the branch's view is re-read. */
+  flushOutbox({ pullAfter: false }).catch(function(){}).then(function(){
+    return pullAll();
+  }).then(function(ok){
+    if(!ok) setSyncStatus('offline');
     applyLang();
-  }).catch(function(){ setSyncStatus('offline'); });
+  });
 }
 
 function openShopSwitcher(){
@@ -678,13 +748,15 @@ function openBranchSwitcher(){
 }
 
 function signOut(){
+  /* Stage 5b: stop the flush timer, but do NOT erase the outbox — the
+     queued work belongs to this shop and must flush after the next
+     sign-in. */
+  stopFlushTimer();
   clearAuth();
   clearMembership();
   activeShopId = null; activeBranchId = null; membershipResolvePromise = null;
   shopMembersCache = []; shopBranchesCache = [];
   recoveryToken = null;
-  cloudReady = false;
-  pendingWipe = false;
   const pw = document.getElementById('loginPassword');
   if(pw) pw.value = '';
   const cf = document.getElementById('loginConfirmPassword');

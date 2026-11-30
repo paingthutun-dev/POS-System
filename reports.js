@@ -294,12 +294,17 @@ function renderDashboard(){
   document.getElementById('topProducts').innerHTML = top.length ? top.map(function(x){
     return '<div><div><strong>' + esc(x.p.name) + '</strong><small>' + esc(x.p.sku) + '</small></div><strong>' + t('dashboard.unitsSold', {count: x.q}) + '</strong></div>';
   }).join('') : '<div class="empty"><p>' + esc(t('dashboard.noSales')) + '</p></div>';
-  // low stock
-  const low = DB.products.filter(function(p){ return p.active && p.stock <= p.minStock; }).sort(function(a,b){ return a.stock - b.stock; });
+  // low stock — Stage 5b: availability, not ledger stock (a pending
+  // sale has already claimed its units).
+  const low = DB.products.filter(function(p){ return p.active && availableStock(p) <= effMinStock(p); }).sort(function(a,b){ return availableStock(a) - availableStock(b); });
   document.getElementById('lowStockNote').textContent = t('dashboard.lowCount', {count: low.length});
   document.getElementById('lowStockList').innerHTML = low.length ? low.slice(0, 6).map(function(p){
-    return '<div><div><strong>' + esc(p.name) + '</strong><small>' + esc(p.sku) + '</small></div><span class="badge ' + (p.stock === 0 ? 'bad' : 'warn') + '">' + t('dashboard.left', {count: p.stock}) + '</span></div>';
+    const avail = availableStock(p);
+    return '<div><div><strong>' + esc(p.name) + '</strong><small>' + esc(p.sku) + '</small></div><span class="badge ' + (avail === 0 ? 'bad' : 'warn') + '">' + t('dashboard.left', {count: avail}) + '</span></div>';
   }).join('') : '<div class="empty"><p>✓</p></div>';
+  /* Stage 5b: the failed-sync banner lives on the Dashboard — refresh
+     it with every render. */
+  updateSyncBanner();
 }
 
 /* ================= POS ================= */
@@ -328,7 +333,7 @@ function renderOrders(){
     const cust = custById(o.customerId);
     const badge = o.status === 'Completed' ? 'good' : o.status === 'PartiallyRefunded' ? 'warn' : o.status === 'Refunded' ? 'warn' : o.status === 'Pending' ? 'warn' : 'bad';
     return '<button type="button" class="list-row" data-order="' + o.id + '" style="width:100%;background:transparent;border-left:0;border-right:0;border-top:0;text-align:left;cursor:pointer">' +
-      '<div class="grow"><strong>' + esc(o.orderNumber) + '</strong><small>' + fmtDate(o.createdAt) + ' · ' + esc(cust ? cust.name : t('common.walkIn')) + ' · ' + esc(tPay(o.paymentMethod)) + '</small></div>' +
+      '<div class="grow"><strong>' + (o.orderNumber ? esc(o.orderNumber) : esc(t('sync.pendingSale'))) + '</strong><small>' + fmtDate(o.createdAt) + ' · ' + esc(cust ? cust.name : t('common.walkIn')) + ' · ' + esc(tPay(o.paymentMethod)) + '</small></div>' +
       '<span class="badge ' + badge + '">' + esc(tStatus(o.status)) + '</span>' +
       '<div class="amt">' + money(netOrderTotal(o)) + (o.status === 'PartiallyRefunded' ? '<br><small><s>' + money(o.total) + '</s></small>' : '') + '</div></button>';
   }).join('') : '<div class="empty"><h3>' + esc(t('orders.noOrders')) + '</h3></div>';
@@ -355,8 +360,8 @@ function renderExpenses(){
       if(deny('expenses_manage')) return;
       if(!confirm(t('common.confirmDelete'))) return;
       DB.expenses = DB.expenses.filter(function(x){ return x.id !== b.dataset.delExpense; });
-      sbDelete('expenses', b.dataset.delExpense);
-      save(); renderExpenses(); toast(t('expenses.deleted'));
+      save([{ op: 'delete', table: 'expenses', rowId: b.dataset.delExpense }]);
+      renderExpenses(); toast(t('expenses.deleted'));
     });
   });
 }
@@ -383,13 +388,15 @@ function openExpenseForm(){
     const amount = parseFloat(document.getElementById('efAmount').value);
     if(!name || !(amount > 0)){ toast(t('common.required')); return; }
     const dv = document.getElementById('efDate').value;
-    DB.expenses.push({
+    const newExp = {
       id: uid('e'), name: name, category: document.getElementById('efCat').value,
       amount: round2(amount), paymentMethod: document.getElementById('efPay').value,
       note: document.getElementById('efNote').value.trim(),
       date: dv ? new Date(dv + 'T12:00:00').getTime() : Date.now()
-    });
-    save(); closeModal(); renderExpenses(); toast(t('expenses.recorded'));
+    };
+    DB.expenses.push(newExp);
+    save([{ op: 'upsert', table: 'expenses', row: newExp, payload: toExpenseRow(newExp) }]);
+    closeModal(); renderExpenses(); toast(t('expenses.recorded'));
   });
 }
 

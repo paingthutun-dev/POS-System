@@ -117,14 +117,14 @@ function refundBadge(s){
 /* After a refund/void RPC succeeds, the server holds the truth (order
    status, refunded_total, stock). Re-pull so the local lists show it.
    Background only — the receipt already shows the server's reply, and a
-   failed pull never blocks the user (the next save/pull retries). */
+   failed pull never blocks the user (the next save/pull retries).
+   Stage 5b: the pull MERGES now (it never replaces local data), so no
+   flush-first is needed — the outbox flushes on its own schedule. */
 function refreshRefundsAfterRpc(){
   if(!authSession) return;
-  pullCloud().then(function(cloud){
-    DB = cloudToLocal(cloud);
-    persistLocal();
+  pullAll().then(function(){
     renderCurrent();
-  }).catch(function(){ /* cloud-wins on the next pull; nothing to show */ });
+  }).catch(function(){ /* the next pull retries; nothing to show */ });
 }
 
 /* ================= refund summary (RPC JSON <-> local rows) ================= */

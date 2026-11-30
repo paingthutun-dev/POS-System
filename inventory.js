@@ -111,11 +111,11 @@ function renderProducts(){
   });
   let list = DB.products.filter(function(p){
     if(q && (p.name + ' ' + p.sku + ' ' + (p.barcode || '')).toLowerCase().indexOf(q) < 0) return false;
-    if(f === 'low' && !(p.stock <= p.minStock)) return false;
+    if(f === 'low' && !(availableStock(p) <= effMinStock(p))) return false;
     return true;
   });
   if(sort === 'name') list.sort(function(a,b){ return a.name.localeCompare(b.name); });
-  else if(sort === 'stock') list.sort(function(a,b){ return a.stock - b.stock; });
+  else if(sort === 'stock') list.sort(function(a,b){ return availableStock(a) - availableStock(b); });
   else if(sort === 'price') list.sort(function(a,b){ return effPrice(b) - effPrice(a); });
   const cats = new Set(DB.products.filter(function(p){ return p.active; }).map(function(p){ return p.category; }));
   document.getElementById('productsDetail').textContent = t('products.detail', {count: DB.products.filter(function(p){ return p.active; }).length, categories: cats.size});
@@ -136,7 +136,7 @@ function renderProducts(){
     '<span class="c-status">' + esc(t('products.colStatus')) + '</span>' +
     '<span class="c-actions"></span></div>';
   const rowHtml = function(p){
-    const stockCls = p.stock === 0 ? ' bad' : (p.stock <= p.minStock ? ' warn' : '');
+    const stockCls = availableStock(p) === 0 ? ' bad' : (availableStock(p) <= effMinStock(p) ? ' warn' : '');
     const status = p.active
       ? '<span class="badge good">' + esc(t('products.active')) + '</span>'
       : '<span class="badge">' + esc(t('products.inactive')) + '</span>';
@@ -144,7 +144,7 @@ function renderProducts(){
       '<div class="c-name"><strong>' + esc(p.name) + '</strong><small><span class="m-sku">' + esc(p.sku) + '</span><span class="m-cat"> · ' + esc(tCat(p.category)) + '</span></small></div>' +
       '<div class="c-cat">' + esc(tCat(p.category)) + '</div>' +
       '<div class="c-price">' + money(effPrice(p)) + '</div>' +
-      '<div class="c-stock"><span class="stock-num' + stockCls + '">' + p.stock + '</span></div>' +
+      '<div class="c-stock"><span class="stock-num' + stockCls + '">' + availableStock(p) + '</span></div>' +
       '<div class="c-status">' + status + '</div>' +
       '<div class="c-actions">' + (canManage ?
         '<button class="btn icon-btn" type="button" data-edit-product="' + p.id + '" aria-label="Edit">✎</button>' +
@@ -176,8 +176,10 @@ function renderProducts(){
       if(!confirm(t('common.confirmDelete'))) return;
       if(p.photo) sbStorageDelete(photoPathFromUrl(p.photo));
       DB.products = DB.products.filter(function(x){ return x.id !== p.id; });
-      sbDelete('products', p.id);
-      save(); renderProducts(); toast(t('products.deleted'));
+      /* Stage 5b: a delete is an outbox entry (tombstone + sync_delete
+         on flush) — the row is gone locally at once. */
+      save([{ op: 'delete', table: 'products', rowId: p.id }]);
+      renderProducts(); toast(t('products.deleted'));
     });
   });
 }
@@ -224,7 +226,7 @@ function openProductForm(id){
        purchase-order receive, so the ledger can never disagree with the
        number on the card. */
     fieldHtml(t('products.stockQty'), '<input type="number" id="pfStock" min="0" step="1" value="' + (p ? p.stock : 0) + '">') +
-    fieldHtml(t('products.minStock'), '<input type="number" id="pfMin" min="0" step="1" value="' + (p ? p.minStock : 5) + '">') +
+    fieldHtml(t('products.minStock'), '<input type="number" id="pfMin" min="0" step="1" value="' + (p ? effMinStock(p) : 5) + '">') +
     '</div>' +
     '<div class="form-actions">' +
     (p ? '<button class="btn danger" type="button" id="pfDelete" style="margin-right:auto">' + esc(t('common.delete')) + '</button>' : '') +
@@ -269,22 +271,25 @@ function openProductForm(id){
       if(p && p.photo) sbStorageDelete(photoPathFromUrl(p.photo));
       data.photo = ''; data.photoPending = '';
     }
-    const oldMin = p ? p.minStock : null;
+    const oldMin = p ? effMinStock(p) : null;
+    const isNew = !p;
     if(p) Object.assign(p, data);
     else DB.products.push(Object.assign({ id: uid('p'), barcode: '', unit: 'pc', description: '', supplier: '', active: true }, data));
     const savedProduct = p || DB.products[DB.products.length - 1];
-    save(); closeModal(); renderProducts(); toast(t('products.saved'));
-    /* Min stock lives on the server (set_min_stock RPC) as well as in the
-       local row: send it when it changed, and create the zero balance for
-       a new product so it shows in the branch ledger. Both are best
-       effort — the product itself is already saved. */
-    if(savedProduct){
-      if(!p || minStock !== oldMin){
-        sbRpc('set_min_stock', { p_shop_id: activeShopId, p_branch_id: activeBranchId, p_product_id: savedProduct.id, p_min_stock: minStock })
-          .catch(function(err){ if(!isNetworkError(err)) toast(mapRpcError(err)); });
-      }
-      if(!p) ensureZeroBalance(savedProduct.id);
+    /* Stage 5b: the product upsert, the min-stock rpc and the zero
+       balance all go out in one save() call — one outbox batch, one
+       flush. The min-stock rpc runs after the product upsert (flush
+       order: upserts → rpcs), so set_min_stock never sees a product
+       the server does not have yet. */
+    const changes = [{ op: 'upsert', table: 'products', row: savedProduct, payload: toProductRow(savedProduct) }];
+    if(savedProduct && (isNew || minStock !== oldMin)){
+      changes.push({ op: 'rpc', rpc: 'set_min_stock', args: { p_shop_id: activeShopId, p_branch_id: activeBranchId, p_product_id: savedProduct.id, p_min_stock: minStock }, idempotency_key: uuidv4(), kind: 'set_min_stock', localProductId: savedProduct.id });
     }
+    if(savedProduct && isNew){
+      changes.push({ op: 'upsert', table: 'stock_balances', row: null, payload: { shop_id: activeShopId, branch_id: activeBranchId, product_id: savedProduct.id, stock: 0, min_stock: 0 }, conflict: 'branch_id,product_id', rowId: savedProduct.id });
+    }
+    save(changes);
+    closeModal(); renderProducts(); toast(t('products.saved'));
   });
   document.getElementById('pfScanBtn').addEventListener('click', function(){ openScanner('product'); });
   /* Photo: file input with accept="image/*" and NO capture attribute, so
@@ -316,8 +321,8 @@ function openProductForm(id){
     if(!confirm(t('common.confirmDelete'))) return;
     if(p.photo) sbStorageDelete(photoPathFromUrl(p.photo));
     DB.products = DB.products.filter(function(x){ return x.id !== p.id; });
-    sbDelete('products', p.id);
-    save(); closeModal(); renderProducts(); toast(t('products.deleted'));
+    save([{ op: 'delete', table: 'products', rowId: p.id }]);
+    closeModal(); renderProducts(); toast(t('products.deleted'));
   });
 }
 
@@ -430,16 +435,20 @@ function showImportSummary(plan){
 
 function doImportProducts(plan){
   if(deny('products_manage')) return;
+  const changes = [];
   plan.adds.forEach(function(d){
     if(!d.sku) d.sku = 'SKU-' + Date.now().toString(36).toUpperCase() + Math.floor(Math.random()*1296).toString(36).toUpperCase();
-    DB.products.push(Object.assign({ id: uid('p'), unit: 'pc', description: '', supplier: '', active: true }, d));
+    const row = Object.assign({ id: uid('p'), unit: 'pc', description: '', supplier: '', active: true }, d);
+    DB.products.push(row);
+    changes.push({ op: 'upsert', table: 'products', row: row, payload: toProductRow(row) });
   });
   plan.updates.forEach(function(u){
     const sku = u.existing.sku; /* keep the stored SKU spelling; it is the match key */
     Object.assign(u.existing, u.data);
     u.existing.sku = sku;
+    changes.push({ op: 'upsert', table: 'products', row: u.existing, payload: toProductRow(u.existing) });
   });
-  save();
+  save(changes);
   renderProducts();
   toast(t('products.imported', {added: plan.adds.length, updated: plan.updates.length, skipped: plan.skipped.length}));
 }
@@ -502,15 +511,16 @@ function renderInventory(){
      UI from showing a meaningless 0). */
   const invValueMetric = document.getElementById('invValue').closest('.metric');
   if(invValueMetric) invValueMetric.style.display = can('cost_prices') ? '' : 'none';
-  const low = DB.products.filter(function(p){ return p.active && p.stock <= p.minStock; });
+  const low = DB.products.filter(function(p){ return p.active && availableStock(p) <= effMinStock(p); });
   document.getElementById('invLow').textContent = low.length;
   document.getElementById('stockList').innerHTML = DB.products.map(function(p){
-    const cls = p.stock === 0 ? 'low' : p.stock <= p.minStock ? 'low' : '';
-    const tag = p.stock === 0 ? t('inventory.out') : p.stock <= p.minStock ? t('inventory.low') : '';
+    const avail = availableStock(p);
+    const cls = avail === 0 ? 'low' : avail <= effMinStock(p) ? 'low' : '';
+    const tag = avail === 0 ? t('inventory.out') : avail <= effMinStock(p) ? t('inventory.low') : '';
     return '<button type="button" data-stock="' + p.id + '" style="display:grid;grid-template-columns:42px 1fr auto;align-items:center;gap:10px;width:100%;border:0;border-bottom:1px solid var(--border);background:transparent;text-align:left;padding:9px 2px">' +
       '<span class="avatar" style="border-radius:8px">' + prodTile(p) + '</span>' +
       '<span><strong style="font-size:12px;display:block">' + esc(p.name) + '</strong><small style="font-size:10px;color:var(--dim)">' + esc(p.sku) + (tag ? ' · ' + esc(tag) : '') + '</small></span>' +
-      '<b style="font-size:16px" class="' + cls + '"' + (cls ? ' style="color:var(--danger)"' : '') + '>' + p.stock + '</b></button>';
+      '<b style="font-size:16px" class="' + cls + '"' + (cls ? ' style="color:var(--danger)"' : '') + '>' + avail + '</b></button>';
   }).join('');
   document.querySelectorAll('[data-stock]').forEach(function(b){
     b.addEventListener('click', function(){
@@ -520,7 +530,7 @@ function renderInventory(){
       const p = prodById(moveProductId);
       document.getElementById('moveForm').classList.remove('hidden');
       document.getElementById('moveProductName').textContent = p.name;
-      document.getElementById('moveProductStock').textContent = t('inventory.current', {count: p.stock});
+      document.getElementById('moveProductStock').textContent = t('inventory.current', {count: availableStock(p)});
       document.getElementById('moveQty').value = '1';
       document.getElementById('moveNote').value = '';
       const uc = document.getElementById('moveUnitCost'); if(uc) uc.value = '';
@@ -538,7 +548,7 @@ function renderInventory(){
     const staff = m.staffId ? staffById(m.staffId) : null;
     const reversible = can('stock_manage') && ['stock_in','stock_out','adjust_in','adjust_out'].indexOf(m.type) >= 0 && !reversedIds[m.id] && m.type !== 'reversal';
     return '<div class="list-row"><div class="avatar" style="border-radius:8px">' + prodTile(p) + '</div>' +
-      '<div class="grow"><strong>' + esc(p ? p.name : '—') + '</strong><small>' + esc(typeLabel[m.type] || m.type) + ' · ' + esc(m.reference || '') + (m.note ? ' · ' + esc(m.note) : '') + (staff ? ' · ' + esc(t('inventory.byStaff', {name: staff.name})) : '') + (reversedIds[m.id] ? ' · ' + esc(t('inventory.reversed')) : '') + '<br>' + fmtDate(m.createdAt) + '</small></div>' +
+      '<div class="grow"><strong>' + esc(p ? p.name : '—') + '</strong><small>' + esc(typeLabel[m.type] || m.type) + ' · ' + esc(m.reference || '') + (m.note ? ' · ' + esc(m.note) : '') + (staff ? ' · ' + esc(t('inventory.byStaff', {name: staff.name})) : '') + (reversedIds[m.id] ? ' · ' + esc(t('inventory.reversed')) : '') + (m.syncStatus === 'pending' ? ' · ' + esc(t('sync.pendingSync')) : '') + (m.syncStatus === 'failed' ? ' · ' + esc(t('sync.failed')) : '') + '<br>' + fmtDate(m.createdAt) + '</small></div>' +
       '<div class="amt" style="color:' + (m.quantity > 0 ? 'var(--good)' : 'var(--danger)') + '">' + sign + m.quantity + '<small style="display:block;color:var(--dim);font-weight:400">' + m.previousStock + ' → ' + m.newStock + '</small></div>' +
       (reversible ? '<button type="button" class="btn" data-reverse="' + m.id + '">' + esc(t('inventory.reverse')) + '</button>' : '') + '</div>';
   }).join('') : '<div class="empty"><p>' + esc(t('inventory.noHistory')) + '</p></div>';
@@ -556,6 +566,50 @@ function renderInventory(){
 /* Stock value from the server's stock_valuation view (quantity on hand ×
    weighted-average cost, this branch) — cached 60s, local rollup while it
    loads or when it fails. Cost roles only; the metric is hidden otherwise. */
+/* Per-branch min-stock overrides (L8): set_min_stock() updates
+   products.min_stock only on the DEFAULT branch; on any other branch
+   it updates only stock_balances.min_stock, so the next pull would
+   revert the displayed value to the stale products.min_stock. The
+   override keeps the branch's own value for display (per shop +
+   branch, in localStorage); it never feeds the push — toProductRow
+   still sends products.min_stock. Residual: an override set on this
+   device masks a min-stock change made on another device for the
+   same branch until this device re-saves it. */
+const BRANCH_MIN_KEY = 'posHtmlBranchMin.v1';
+let branchMinStock = null; /* {key, values:{productId: min}} or null */
+function branchMinKey(){ return (activeShopId || '') + ':' + (activeBranchId || ''); }
+function loadBranchMinStock(){
+  if(branchMinStock && branchMinStock.key === branchMinKey()) return branchMinStock.values;
+  try{
+    const d = JSON.parse(localStorage.getItem(BRANCH_MIN_KEY) || 'null');
+    if(d && d.key === branchMinKey()){ branchMinStock = d; return d.values; }
+  }catch(e){}
+  branchMinStock = { key: branchMinKey(), values: {} };
+  return branchMinStock.values;
+}
+function saveBranchMinStock(){
+  if(!branchMinStock) return;
+  try{ localStorage.setItem(BRANCH_MIN_KEY, JSON.stringify(branchMinStock)); }catch(e){}
+}
+function effMinStock(p){ const v = loadBranchMinStock(); return (p && v[p.id] != null) ? v[p.id] : (p ? (p.minStock || 0) : 0); }
+function setBranchMinStock(productId, min){
+  const v = loadBranchMinStock();
+  v[productId] = min;
+  saveBranchMinStock();
+}
+/* Read the server balance for (branch, product) and keep its
+   min_stock as the display override — called after a set_min_stock
+   save so the display matches the server even on a non-default
+   branch. On the default branch the balance and the product agree,
+   so the override is a harmless no-op. */
+function refreshBranchMinStock(productId){
+  if(!authSession || !activeShopId || !activeBranchId || !productId) return Promise.resolve();
+  return fetch(SB_URL + '/rest/v1/stock_balances?select=min_stock&shop_id=eq.' + encodeURIComponent(activeShopId) + '&branch_id=eq.' + encodeURIComponent(activeBranchId) + '&product_id=eq.' + encodeURIComponent(productId), { headers: sbHeaders(false) })
+    .then(function(r){ if(!r.ok) throw new Error('sb ' + r.status); return r.json(); })
+    .then(function(rows){ if(rows && rows[0] && rows[0].min_stock != null) setBranchMinStock(productId, Number(rows[0].min_stock) || 0); })
+    .catch(function(){ /* display keeps the old value; the next pull re-reads products.min_stock */ });
+}
+
 function refreshValuation(){
   const el = document.getElementById('invValue');
   if(!el) return;
@@ -565,8 +619,7 @@ function refreshValuation(){
     el.textContent = money(invValuationCache);
     return;
   }
-  fetch(SB_URL + '/rest/v1/stock_valuation?select=stock_value&shop_id=eq.' + encodeURIComponent(activeShopId) + '&branch_id=eq.' + encodeURIComponent(activeBranchId), { headers: sbHeaders(false) })
-    .then(function(r){ if(!r.ok) throw new Error('sb ' + r.status); return r.json(); })
+  fetchPagedJson(SB_URL + '/rest/v1/stock_valuation?select=stock_value&shop_id=eq.' + encodeURIComponent(activeShopId) + '&branch_id=eq.' + encodeURIComponent(activeBranchId) + '&order=product_id')
     .then(function(rows){
       const total = rows.reduce(function(s, row){ return s + (Number(row.stock_value) || 0); }, 0);
       invValuationCache = total; invValuationAt = Date.now();
@@ -575,22 +628,16 @@ function refreshValuation(){
     .catch(function(){ /* keep the local rollup */ });
 }
 
-/* Create the zero balance for a new product in the active branch, so it
-   shows in the branch ledger before its first movement. Best effort: the
-   stock_balances INSERT-zero policy allows it for manager+; a failure
-   (e.g. offline) is silent — the balance appears with the first stock
-   movement instead. */
-function ensureZeroBalance(productId){
-  if(!authSession || !activeShopId || !activeBranchId) return;
-  sbUpsert('stock_balances', [{ shop_id: activeShopId, branch_id: activeBranchId, product_id: productId, quantity: 0, min_stock: 0 }], 'branch_id,product_id').catch(function(){});
-}
-
 /* Stock movement through the server (STEP 5 §5): record_stock_movement()
-   is the only writer of stock now. The server locks the balance, rejects
-   a stock-out that would go negative (no silent clamp to zero — the old
-   bug), recalculates the weighted-average cost and writes the movement
-   row. The local mirror is updated from the reply (previous/new stock);
-   the next cloud pull replaces it with the server's own row. */
+   is the only writer of stock now. Stage 5b queues the call: the local
+   movement is written at once with syncStatus 'pending' and the server
+   reply is applied on flush (applyMovementReply). A stock-out that
+   exceeds the available stock is refused immediately — the server would
+   reject it too, but the user learns at once instead of after a failed
+   flush. NOTE: record_stock_movement() takes no idempotency key (Stage 4
+   signature), so a lost reply followed by a retry can double-post a
+   movement — a known residual; the entry's own key dedupes the outbox
+   side only. */
 function saveMovement(){
   if(deny('stock_manage')) return;
   const p = prodById(moveProductId); if(!p) return;
@@ -600,54 +647,91 @@ function saveMovement(){
   const unitCostEl = document.getElementById('moveUnitCost');
   const unitCost = unitCostEl ? (parseFloat(unitCostEl.value) || null) : null;
   if((type === 'adjust_in' || type === 'adjust_out') && !note){ toast(t('inventory.reasonRequired')); return; }
+  const signed = (type === 'stock_out' || type === 'adjust_out') ? -qty : qty;
+  if(signed < 0 && qty > availableStock(p)){ toast(t('sync.reservedOut', {count: availableStock(p)})); return; }
   const btn = document.getElementById('moveSaveBtn');
   if(btn) btn.disabled = true;
-  sbRpc('record_stock_movement', { p_shop_id: activeShopId, p_branch_id: activeBranchId, p_product_id: p.id, p_type: type, p_qty: qty, p_unit_cost: unitCost, p_reference: null, p_note: (note || null) })
-    .then(function(res){
-      p.stock = Number(res.new_stock);
-      DB.movements.unshift({ id: res.movement_id, productId: p.id, type: res.type, quantity: Number(res.quantity), previousStock: Number(res.previous_stock), newStock: Number(res.new_stock), reference: res.reference || '', note: note, staffId: (loadMembership() && loadMembership().staffId) || null, unitCost: (res.avg_cost != null ? Number(res.avg_cost) : null), createdAt: Date.now() });
-      save();
-      document.getElementById('moveForm').classList.add('hidden');
-      moveProductId = null;
-      renderInventory(); toast(t('inventory.updated'));
-    })
-    .catch(function(err){
-      console.warn('[inventory] record_stock_movement failed', err);
-      toast(mapRpcError(err));
-    })
-    .finally(function(){ if(btn) btn.disabled = false; });
+  const movement = { id: uid('m'), productId: p.id, type: type, quantity: signed, previousStock: p.stock, newStock: p.stock + signed, reference: '', note: note, staffId: (loadMembership() && loadMembership().staffId) || null, unitCost: unitCost, createdAt: Date.now(), syncStatus: 'pending' };
+  DB.movements.unshift(movement);
+  save([
+    { op: 'put', table: 'inventory_movements', row: movement },
+    { op: 'rpc', rpc: 'record_stock_movement', args: { p_shop_id: activeShopId, p_branch_id: activeBranchId, p_product_id: p.id, p_type: type, p_qty: qty, p_unit_cost: unitCost, p_reference: null, p_note: (note || null) }, idempotency_key: uuidv4(), kind: 'movement', localMovementId: movement.id }
+  ]);
+  document.getElementById('moveForm').classList.add('hidden');
+  moveProductId = null;
+  renderInventory(); toast(t('inventory.updated'));
+  if(btn) btn.disabled = false;
+  scheduleFlush();
+}
+
+/* The record_stock_movement() reply, applied in place to the Pending
+   mirror: the server is the truth for the movement id, the reference
+   and the new stock. The old local id's store row is dropped first, or
+   the next load shows the movement twice. */
+function applyMovementReply(entry, res){
+  const m = DB.movements.find(function(x){ return x.id === entry.localMovementId; });
+  if(!m) return;
+  m.id = res.movement_id || m.id;
+  m.type = res.type || m.type;
+  m.quantity = Number(res.quantity);
+  m.previousStock = Number(res.previous_stock);
+  m.newStock = Number(res.new_stock);
+  m.reference = res.reference || m.reference;
+  if(res.avg_cost != null) m.unitCost = Number(res.avg_cost);
+  delete m.syncStatus; delete m.syncError;
+  const p = prodById(m.productId);
+  if(p) p.stock = Number(res.new_stock);
+  const done = function(){ save(); renderInventory(); };
+  if(USE_IDB && entry.localMovementId && entry.localMovementId !== m.id){
+    idb.table('inventory_movements').delete(entry.localMovementId).then(done).catch(done);
+  } else done();
 }
 
 /* Reverse one movement (STEP 5 §6): the server writes a compensating
-   movement and never touches the original row — history stays immutable. */
+   movement and never touches the original row — history stays immutable.
+   Stage 5b queues the call: the reversal mirror is written at once with
+   syncStatus 'pending' and the reply replaces it on flush
+   (applyReverseReply). */
 function reverseMovement(movementId, reason){
   if(deny('stock_manage')) return;
-  sbRpc('reverse_movement', { p_shop_id: activeShopId, p_movement_id: movementId, p_reason: reason })
-    .then(function(res){
-      /* The server's reply names the reversal rows; the local mirror
-         refreshes from the next pull, but show the reversal at once. Each
-         reversed[] entry carries the reversal's own movement id and the
-         signed quantity (-original). */
-      const orig = DB.movements.find(function(m){ return m.id === movementId; });
-      if(orig){
-        (res.reversed || []).forEach(function(rv){
-          DB.movements.unshift({ id: rv.reversal_movement_id || uid('m'), productId: orig.productId, type: 'reversal', quantity: Number(rv.quantity) || 0, previousStock: null, newStock: (rv.new_stock != null ? Number(rv.new_stock) : null), reference: res.reference || '', note: reason, staffId: (loadMembership() && loadMembership().staffId) || null, relatedMovementId: movementId, createdAt: Date.now() });
-        });
-        /* One leg (the usual case): the server's new_stock is authoritative
-           for this product in this branch. A transfer reversal has two
-           legs in two branches — leave the local stock to the next pull. */
-        if(res.reversed && res.reversed.length === 1 && res.reversed[0].new_stock != null){
-          const p = prodById(orig.productId);
-          if(p) p.stock = Number(res.reversed[0].new_stock);
-        }
-        save(); renderInventory();
-      }
-      toast(t('inventory.reversedDone'));
-    })
-    .catch(function(err){
-      console.warn('[inventory] reverse_movement failed', err);
-      toast(mapRpcError(err));
-    });
+  const orig = DB.movements.find(function(m){ return m.id === movementId; });
+  if(!orig) return;
+  const mirror = { id: uid('m'), productId: orig.productId, type: 'reversal', quantity: -orig.quantity, previousStock: null, newStock: null, reference: '', note: reason, staffId: (loadMembership() && loadMembership().staffId) || null, relatedMovementId: movementId, createdAt: Date.now(), syncStatus: 'pending' };
+  DB.movements.unshift(mirror);
+  save([
+    { op: 'put', table: 'inventory_movements', row: mirror },
+    { op: 'rpc', rpc: 'reverse_movement', args: { p_shop_id: activeShopId, p_movement_id: movementId, p_reason: reason }, idempotency_key: uuidv4(), kind: 'reverse', localMovementId: mirror.id }
+  ]);
+  renderInventory(); toast(t('inventory.reversedDone'));
+  scheduleFlush();
+}
+
+/* The reverse_movement() reply, applied in place to the Pending
+   reversal mirror: the server names the reversal rows; each reversed[]
+   entry carries the reversal's own movement id and the signed quantity
+   (-original). The mirror's local id is replaced with the server's. */
+function applyReverseReply(entry, res){
+  const mirror = DB.movements.find(function(x){ return x.id === entry.localMovementId; });
+  if(!mirror) return;
+  const rv = (res.reversed || [])[0] || null;
+  if(rv){
+    mirror.id = rv.reversal_movement_id || mirror.id;
+    mirror.quantity = Number(rv.quantity) || mirror.quantity;
+    mirror.newStock = (rv.new_stock != null ? Number(rv.new_stock) : mirror.newStock);
+  }
+  mirror.reference = res.reference || mirror.reference;
+  delete mirror.syncStatus; delete mirror.syncError;
+  /* One leg (the usual case): the server's new_stock is authoritative
+     for this product in this branch. A transfer reversal has two legs
+     in two branches — leave the local stock to the next pull. */
+  if(res.reversed && res.reversed.length === 1 && res.reversed[0].new_stock != null){
+    const p = prodById(mirror.productId);
+    if(p) p.stock = Number(res.reversed[0].new_stock);
+  }
+  const done = function(){ save(); renderInventory(); };
+  if(USE_IDB && entry.localMovementId && entry.localMovementId !== mirror.id){
+    idb.table('inventory_movements').delete(entry.localMovementId).then(done).catch(done);
+  } else done();
 }
 
 /* ================= branch transfer ================= */
@@ -656,7 +740,7 @@ function openTransferModal(){
   if(deny('stock_manage')) return;
   if(shopBranchesCache.length < 2){ toast(t('sale.invalidBranch')); return; }
   const prodOpts = DB.products.filter(function(p){ return p.active; }).map(function(p){
-    return '<option value="' + esc(p.id) + '">' + esc(p.name) + ' (' + p.stock + ')</option>';
+    return '<option value="' + esc(p.id) + '">' + esc(p.name) + ' (' + availableStock(p) + ')</option>';
   }).join('');
   const branchOpts = function(selectedId){
     return shopBranchesCache.map(function(b){
@@ -683,20 +767,28 @@ function openTransferModal(){
     const qty = Math.max(1, parseInt(document.getElementById('trQty').value, 10) || 1);
     const note = document.getElementById('trNote').value.trim();
     if(from === to){ toast(t('sale.invalidBranch')); return; }
+    const p = prodById(pid);
+    /* A transfer out of the active branch is a stock-out: refuse at
+       once when it exceeds the available stock. */
+    if(from === activeBranchId && p && qty > availableStock(p)){ toast(t('sync.reservedOut', {count: availableStock(p)})); return; }
     const btn = document.getElementById('trSave');
     btn.disabled = true;
-    sbRpc('transfer_stock', { p_shop_id: activeShopId, p_from_branch_id: from, p_to_branch_id: to, p_product_id: pid, p_qty: qty, p_note: (note || null) })
-      .then(function(res){
-        const p = prodById(pid);
-        if(p && from === activeBranchId) p.stock = Number(res.source_stock_after);
-        save(); closeModal(); renderInventory(); toast(t('inventory.transferDone'));
-      })
-      .catch(function(err){
-        console.warn('[inventory] transfer_stock failed', err);
-        toast(mapRpcError(err));
-      })
-      .finally(function(){ btn.disabled = false; });
+    /* Stage 5b: the transfer is queued; the reply applies the source
+       branch's new stock on flush (applyTransferReply). */
+    save([{ op: 'rpc', rpc: 'transfer_stock', args: { p_shop_id: activeShopId, p_from_branch_id: from, p_to_branch_id: to, p_product_id: pid, p_qty: qty, p_note: (note || null) }, idempotency_key: uuidv4(), kind: 'transfer', localProductId: pid, localBranchId: from }]);
+    closeModal(); renderInventory(); toast(t('inventory.transferDone'));
+    btn.disabled = false;
+    scheduleFlush();
   });
+}
+
+/* The transfer_stock() reply: the source branch's new stock is
+   authoritative — but only when the transfer left the active branch;
+   a transfer INTO this branch leaves its stock to the next pull. */
+function applyTransferReply(entry, res){
+  const p = prodById(entry.localProductId);
+  if(p && entry.localBranchId === activeBranchId && res.source_stock_after != null) p.stock = Number(res.source_stock_after);
+  save(); renderInventory();
 }
 
 /* ================= suppliers ================= */
@@ -737,17 +829,19 @@ function openSupplierForm(id){
     const name = document.getElementById('supName').value.trim();
     if(!name){ toast(t('common.required')); return; }
     const data = { name: name, phone: document.getElementById('supPhone').value.trim(), email: document.getElementById('supEmail').value.trim(), address: document.getElementById('supAddress').value.trim(), notes: document.getElementById('supNotes').value.trim(), active: true };
+    let savedSup = s;
     if(s) Object.assign(s, data);
-    else (DB.suppliers = DB.suppliers || []).push(Object.assign({ id: uuidv4() }, data)); /* suppliers.id is uuid — uid('sup') text is rejected on push */
-    save(); closeModal(); renderSuppliers(); toast(t('inventory.updated'));
+    else { savedSup = Object.assign({ id: uuidv4() }, data); (DB.suppliers = DB.suppliers || []).push(savedSup); } /* suppliers.id is uuid — uid('sup') text is rejected on push */
+    save([{ op: 'upsert', table: 'suppliers', row: savedSup, payload: toSupplierRow(savedSup) }]);
+    closeModal(); renderSuppliers(); toast(t('inventory.updated'));
   });
   const del = document.getElementById('supDelete');
   if(del) del.addEventListener('click', function(){
     if(deny('stock_manage')) return;
     if(!confirm(t('common.confirmDelete'))) return;
     DB.suppliers = DB.suppliers.filter(function(x){ return x.id !== s.id; });
-    sbDelete('suppliers', s.id);
-    save(); closeModal(); renderSuppliers(); toast(t('products.deleted'));
+    save([{ op: 'delete', table: 'suppliers', rowId: s.id }]);
+    closeModal(); renderSuppliers(); toast(t('products.deleted'));
   });
 }
 
@@ -775,6 +869,16 @@ function renderPurchaseOrders(){
   });
 }
 
+/* Offline PO number: the server mints the real one (next_doc_number)
+   when online; offline, a local number must never collide with
+   another device's — the old count-based number could, and the
+   upsert on unique (shop_id, po_number) would overwrite the other
+   device's PO (L11). A random suffix makes a collision
+   near-impossible. */
+function localPoNumber(){
+  return 'PO-' + new Date().getFullYear() + '-' + String(1000 + (DB.purchaseOrders || []).length + 1).slice(1) + '-' + Math.random().toString(36).slice(2, 6).toUpperCase();
+}
+
 function openPoForm(id){
   if(deny('stock_manage')) return;
   const po = id ? (DB.purchaseOrders || []).find(function(x){ return x.id === id; }) : null;
@@ -798,15 +902,23 @@ function openPoForm(id){
           ['draft','ordered'].map(function(st){ return '<option value="' + st + '">' + esc(t(PO_STATUS_LABEL[st])) + '</option>'; }).join('') + '</select>')) +
     '<div class="panel-head" style="margin-top:8px"><div><h2>' + esc(t('products.title')) + '</h2></div></div>' +
     '<div id="poLines">' + lines.map(function(it, i){
-      return '<div class="form-grid" data-po-line="' + i + '">' +
-        fieldHtml(t('products.productName'), '<select data-po-product>' + DB.products.filter(function(p){ return p.active; }).map(function(p){ return '<option value="' + esc(p.id) + '"' + (it.productId === p.id ? ' selected' : '') + '>' + esc(p.name) + '</option>'; }).join('') + '</select>') +
+      /* Keep the line's id on the row so an edit upserts the same lines
+         instead of minting fresh ones (F3: fresh ids on every save left
+         the old lines on the server, so they came back — and every edit
+         duplicated the PO's lines). The line's product stays in the
+         options even when inactive (F3b): without it the select falls
+         back to the first active product and the save silently changes
+         the line's product. */
+      const lineProdOpts = DB.products.filter(function(p){ return p.active || p.id === it.productId; }).map(function(p){ return '<option value="' + esc(p.id) + '"' + (it.productId === p.id ? ' selected' : '') + '>' + esc(p.name) + '</option>'; }).join('');
+      return '<div class="form-grid" data-po-line="' + i + '" data-line-id="' + esc(it.id || '') + '">' +
+        fieldHtml(t('products.productName'), '<select data-po-product>' + lineProdOpts + '</select>') +
         fieldHtml(t('inventory.quantity'), '<input type="number" data-po-qty min="1" step="1" value="' + it.quantity + '">') +
         fieldHtml(t('products.costPrice'), '<input type="number" data-po-cost min="0" step="any" value="' + it.unitCost + '">') +
         '</div>';
     }).join('') + '</div>' +
     '<button class="btn" type="button" id="poAddLine">＋ ' + esc(t('products.title')) + '</button>' +
     '<div class="form-actions" style="margin-top:12px">' +
-    (po && po.status === 'draft' ? '<button class="btn danger" type="button" id="poDelete" style="margin-right:auto">' + esc(t('common.delete')) + '</button>' : '') +
+    (po && po.status === 'draft' && can('settings_shop') ? '<button class="btn danger" type="button" id="poDelete" style="margin-right:auto">' + esc(t('common.delete')) + '</button>' : '') +
     '<button class="btn" type="button" data-close>' + esc(t('common.cancel')) + '</button>' +
     '<button class="btn primary" type="button" id="poSave">' + esc(t('common.save')) + '</button></div>'
   );
@@ -830,7 +942,13 @@ function openPoForm(id){
       const qty = Math.max(1, parseInt(row.querySelector('[data-po-qty]').value, 10) || 1);
       const cost = parseFloat(row.querySelector('[data-po-cost]').value) || 0;
       const p = prodById(pid);
-      newLines.push({ id: uuidv4(), purchaseOrderId: po ? po.id : null, productId: pid, productName: p ? p.name : '', quantity: qty, unitCost: cost, receivedQty: 0, lineTotal: round2(qty * cost) }); /* purchase_order_items.id is uuid */
+      /* Reuse the row's line id when it has one (F3) — a fresh id on
+         every save left the old lines on the server. New rows get one.
+         A reused line keeps its received qty: the form never shows it,
+         so rebuilding with 0 would silently un-receive stock. */
+      const lineId = row.getAttribute('data-line-id') || uuidv4();
+      const oldLine = po ? (DB.purchaseOrderItems || []).find(function(x){ return x.id === lineId; }) : null;
+      newLines.push({ id: lineId, purchaseOrderId: po ? po.id : null, productId: pid, productName: p ? p.name : '', quantity: qty, unitCost: cost, receivedQty: (oldLine ? oldLine.receivedQty : 0), lineTotal: round2(qty * cost) }); /* purchase_order_items.id is uuid */
     });
     if(!newLines.length){ toast(t('common.required')); return; }
     const total = round2(newLines.reduce(function(s, l){ return s + l.lineTotal; }, 0));
@@ -843,8 +961,19 @@ function openPoForm(id){
         savedPo.supplierId = supId; savedPo.status = status; savedPo.total = total;
       }
       newLines.forEach(function(l){ l.purchaseOrderId = savedPo.id; });
+      /* Lines the form no longer has were removed: delete them on the
+         server, or they come back on the next pull (F3 — the push
+         only ever upserted the remaining lines). A line with received
+         stock is never deleted. Stage 5b: the deletes are outbox
+         entries, queued with the upserts in one save() call. */
+      const oldLines = (DB.purchaseOrderItems || []).filter(function(it){ return it.purchaseOrderId === savedPo.id; });
+      const removed = oldLines.filter(function(it){ return it.receivedQty <= 0 && !newLines.some(function(n){ return n.id === it.id; }); });
       DB.purchaseOrderItems = (DB.purchaseOrderItems || []).filter(function(it){ return it.purchaseOrderId !== savedPo.id; }).concat(newLines);
-      save(); closeModal(); renderPurchaseOrders(); toast(t('inventory.updated'));
+      const changes = [{ op: 'upsert', table: 'purchase_orders', row: savedPo, payload: toPurchaseOrderRow(savedPo) }];
+      newLines.forEach(function(l){ changes.push({ op: 'upsert', table: 'purchase_order_items', row: l, payload: toPurchaseOrderItemRow(l) }); });
+      removed.forEach(function(it){ changes.push({ op: 'delete', table: 'purchase_order_items', rowId: it.id }); });
+      save(changes);
+      closeModal(); renderPurchaseOrders(); toast(t('inventory.updated'));
     };
     if(po) saveLocal(po.poNumber);
     else if(authSession && activeShopId){
@@ -853,24 +982,33 @@ function openPoForm(id){
          number is used and the server re-numbers it on the next sync. */
       sbRpc('next_doc_number', { p_shop_id: activeShopId, p_kind: 'po', p_prefix: (DB.settings.invoicePrefix || null) })
         .then(function(num){ saveLocal(num); })
-        .catch(function(){ saveLocal('PO-' + new Date().getFullYear() + '-' + String(1000 + (DB.purchaseOrders || []).length + 1).slice(1)); });
-    } else saveLocal('PO-' + new Date().getFullYear() + '-' + String(1000 + (DB.purchaseOrders || []).length + 1).slice(1));
+        .catch(function(){ saveLocal(localPoNumber()); });
+    } else saveLocal(localPoNumber());
   });
   const del = document.getElementById('poDelete');
   if(del) del.addEventListener('click', function(){
-    if(deny('stock_manage')) return;
+    if(deny('settings_shop')) return;
     if(!confirm(t('common.confirmDelete'))) return;
     DB.purchaseOrders = DB.purchaseOrders.filter(function(x){ return x.id !== po.id; });
+    const poLines = (DB.purchaseOrderItems || []).filter(function(it){ return it.purchaseOrderId === po.id; });
     DB.purchaseOrderItems = (DB.purchaseOrderItems || []).filter(function(it){ return it.purchaseOrderId !== po.id; });
-    sbDelete('purchase_orders', po.id);
-    save(); closeModal(); renderPurchaseOrders(); toast(t('products.deleted'));
+    /* PO delete is owner/admin only on the server (F4): a manager used
+       to see the button, get a "deleted" toast, and watch the PO come
+       back on the next pull — the 403 was swallowed by fire-and-forget
+       sbDelete. The button is hidden for managers too (template).
+       Stage 5b: the delete is an outbox entry; a 403 on flush marks it
+       blocked instead of silently dropping it. */
+    const changes = [{ op: 'delete', table: 'purchase_orders', rowId: po.id }];
+    poLines.forEach(function(it){ changes.push({ op: 'delete', table: 'purchase_order_items', rowId: it.id }); });
+    save(changes);
+    closeModal(); renderPurchaseOrders(); toast(t('products.deleted'));
   });
 }
 
 /* Receive a PO (STEP 5 §8): the server adds the stock (weighted-average
    cost), marks lines received and moves the PO to received /
-   partially_received. The local rows refresh from the next pull; the
-   received quantities are shown at once from the reply. */
+   partially_received. Stage 5b queues the call; the reply applies the
+   received quantities on flush (applyReceiveReply). */
 function receivePo(poId){
   if(deny('stock_manage')) return;
   const po = (DB.purchaseOrders || []).find(function(x){ return x.id === poId; });
@@ -879,22 +1017,26 @@ function receivePo(poId){
   const open = lines.filter(function(it){ return it.receivedQty < it.quantity; });
   if(!open.length){ toast(t('inventory.receiveDone')); return; }
   const payload = open.map(function(it){ return { purchase_order_item_id: it.id, qty: it.quantity - it.receivedQty }; });
-  sbRpc('receive_purchase_order', { p_shop_id: activeShopId, p_po_id: poId, p_branch_id: activeBranchId, p_lines: payload, p_note: null })
-    .then(function(res){
-      po.status = res.status;
-      if(res.status === 'received') po.receivedDate = Date.now();
-      (res.lines || []).forEach(function(rl){
-        const it = lines.find(function(x){ return x.id === rl.purchase_order_item_id; });
-        /* The reply's received_qty is THIS receive only — add it to the
-           running total, do not replace it. */
-        if(it) it.receivedQty = (it.receivedQty || 0) + (Number(rl.received_qty) || 0);
-      });
-      save(); renderPurchaseOrders(); renderInventory(); toast(t('inventory.receiveDone'));
-    })
-    .catch(function(err){
-      console.warn('[inventory] receive_purchase_order failed', err);
-      toast(mapRpcError(err));
-    });
+  save([{ op: 'rpc', rpc: 'receive_purchase_order', args: { p_shop_id: activeShopId, p_po_id: poId, p_branch_id: activeBranchId, p_lines: payload, p_note: null }, idempotency_key: uuidv4(), kind: 'receive', localPoId: poId }]);
+  toast(t('inventory.receiveDone'));
+  scheduleFlush();
+}
+
+/* The receive_purchase_order() reply: the received quantities are the
+   reply's own receive only — added to the running totals, never
+   replacing them. The PO status moves to received /
+   partially_received. */
+function applyReceiveReply(entry, res){
+  const po = (DB.purchaseOrders || []).find(function(x){ return x.id === entry.localPoId; });
+  if(!po) return;
+  po.status = res.status;
+  if(res.status === 'received') po.receivedDate = Date.now();
+  const lines = (DB.purchaseOrderItems || []).filter(function(it){ return it.purchaseOrderId === po.id; });
+  (res.lines || []).forEach(function(rl){
+    const it = lines.find(function(x){ return x.id === rl.purchase_order_item_id; });
+    if(it) it.receivedQty = (it.receivedQty || 0) + (Number(rl.received_qty) || 0);
+  });
+  save(); renderPurchaseOrders(); renderInventory();
 }
 
 /* ================= orders ================= */

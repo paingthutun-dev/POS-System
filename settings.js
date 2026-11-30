@@ -153,7 +153,7 @@ function backupFilename(prefix){
 
 function backupEnvelope(){
   return { app:'pos-html', version:1, exportedAt:new Date().toISOString(),
-    data:{ settings:DB.settings, products:DB.products, customers:DB.customers, staff:DB.staff, expenses:DB.expenses, suppliers:(DB.suppliers || []), purchaseOrders:(DB.purchaseOrders || []), purchaseOrderItems:(DB.purchaseOrderItems || []), nextOrderSeq:DB.nextOrderSeq } };
+    data:{ settings:DB.settings, products:DB.products, customers:DB.customers, staff:DB.staff, expenses:DB.expenses, suppliers:(DB.suppliers || []), purchaseOrders:(DB.purchaseOrders || []), purchaseOrderItems:(DB.purchaseOrderItems || []) } };
 }
 
 function downloadBlob(filename, blob){
@@ -196,7 +196,6 @@ function validateBackup(parsed){
     if(!Array.isArray(data[required[i]])) return null;
   }
   ['suppliers','purchaseOrders','purchaseOrderItems'].forEach(function(k){ if(!Array.isArray(data[k])) data[k] = []; });
-  if(data.nextOrderSeq != null && typeof data.nextOrderSeq !== 'number') return null;
   return { data: data, exportedAt: exportedAt };
 }
 
@@ -227,12 +226,11 @@ function doRestore(data){
   /* Safety copy of the CURRENT data first, then replace. */
   downloadJson(backupFilename('pos-backup-before-restore'), backupEnvelope());
   const restored = JSON.parse(JSON.stringify(data));
-  if(typeof restored.nextOrderSeq !== 'number') restored.nextOrderSeq = 5;
   /* Server-owned tables are NEVER restored from a file and NEVER wiped:
      orders and stock history stay exactly as they are on the server. The
      current local mirror is kept and the next cloud pull refreshes it.
      (Before Stage 4 this restore wiped the cloud first — that would now
-     delete server orders pushCloud can no longer re-push: data loss.) */
+     delete server orders the outbox can no longer re-push: data loss.) */
   restored.orders = DB.orders;
   restored.movements = DB.movements;
   restored.suppliers = Array.isArray(restored.suppliers) ? restored.suppliers : [];
@@ -241,15 +239,20 @@ function doRestore(data){
   DB = ensureCollections(restored);
   cart = [];
   clearPushed(); /* every row is new again after a restore */
-  persistLocal(); /* no schedulePush here: pushCloud below pushes the restored rows */
-  applyLang();
-  showView(landingView());
-  toast(t('backup.restored'));
-  pushCloud().then(function(ok){
-    if(ok){ showBackupMsg(''); }
-    else { showBackupMsg(t('backup.restoredSyncFailed')); toast(t('backup.restoredSyncFailed')); }
+  /* Stage 5b: write the restored rows to the stores, then queue a reset
+     entry. The flush purges the old tombstones, sync-deletes the server
+     rows that are no longer in the restored set, and upserts the
+     restored rows — it never wipes the server's orders. */
+  setSyncStatus('syncing');
+  idbPutAll(DB).then(function(){
+    return save([{ op: 'reset', reason: 'restore' }]);
+  }).then(function(){
+    applyLang();
+    showView(landingView());
+    toast(t('backup.restored'));
+    retryPendingPhotos();
+    updateSyncCounts().then(function(){ setSyncStatus(computeStatus()); });
   });
-  retryPendingPhotos(); /* a photo restored from backup but not yet uploaded gets its turn now */
 }
 
 function onRestoreFilePicked(e){
@@ -310,17 +313,19 @@ function openCustomerForm(id){
     const name = document.getElementById('cfName').value.trim();
     if(!name){ toast(t('common.required')); return; }
     const data = { name: name, phone: document.getElementById('cfPhone').value.trim(), address: document.getElementById('cfAddress').value.trim(), notes: document.getElementById('cfNotes').value.trim() };
+    let savedCust = c;
     if(c) Object.assign(c, data);
-    else DB.customers.push(Object.assign({ id: uid('c'), email: '' }, data));
-    save(); closeModal(); renderCustomers(); toast(t('customers.saved'));
+    else { savedCust = Object.assign({ id: uid('c'), email: '' }, data); DB.customers.push(savedCust); }
+    save([{ op: 'upsert', table: 'customers', row: savedCust, payload: toCustomerRow(savedCust) }]);
+    closeModal(); renderCustomers(); toast(t('customers.saved'));
   });
   const del = document.getElementById('cfDelete');
   if(del) del.addEventListener('click', function(){
     if(deny('customers_delete')) return;
     if(!confirm(t('common.confirmDelete'))) return;
     DB.customers = DB.customers.filter(function(x){ return x.id !== c.id; });
-    sbDelete('customers', c.id);
-    save(); closeModal(); renderCustomers(); toast(t('customers.deleted'));
+    save([{ op: 'delete', table: 'customers', rowId: c.id }]);
+    closeModal(); renderCustomers(); toast(t('customers.deleted'));
   });
 }
 
@@ -362,7 +367,12 @@ function renderSettingsForm(){
   if(updBtn) updBtn.onclick = checkForUpdate;
   const syncBtn = document.getElementById('syncNowBtn');
   if(syncBtn) syncBtn.onclick = manualSync;
+  const viewFailedBtn = document.getElementById('viewFailedBtn');
+  if(viewFailedBtn) viewFailedBtn.onclick = openFailedSyncLog;
   updateSyncErrorDetail();
+  /* Stage 5b: refresh the panel's counts + status line from the outbox
+     whenever Settings opens. */
+  updateSyncCounts().then(function(){ setSyncStatus(computeStatus()); });
   document.querySelectorAll('#setLangToggle button').forEach(function(b){ b.classList.toggle('active', b.dataset.lang === s.lang); });
   document.querySelectorAll('#setThemeToggle button').forEach(function(b){ b.classList.toggle('active', b.dataset.theme === currentTheme()); });
   document.getElementById('staffList').innerHTML = DB.staff.map(function(m){
@@ -406,8 +416,8 @@ function renderSettingsForm(){
       if(deny('staff_manage')) return;
       if(!confirm(t('common.confirmDelete'))) return;
       DB.staff = DB.staff.filter(function(x){ return x.id !== b.dataset.delStaff; });
-      sbDelete('staff', b.dataset.delStaff);
-      save(); renderSettingsForm(); toast(t('staff.deleted'));
+      save([{ op: 'delete', table: 'staff', rowId: b.dataset.delStaff }]);
+      renderSettingsForm(); toast(t('staff.deleted'));
     });
   });
   renderHardware();
@@ -464,6 +474,10 @@ function linkStaffAccount(m, email){
     }).then(function(r){
       if(r.status === 401){ handleAuthError(401); throw new Error('staff link 401'); }
       if(r.status === 403){ handleAuthError(403); throw new Error('staff link 403'); }
+      /* 409 on the PATCH means ANOTHER staff row already holds this
+         login (L9) — the link is a conflict, not a success. Say so
+         plainly instead of the raw 'staff link 409'. */
+      if(r.status === 409){ renderSettingsForm(); toast(t('staff.linkConflict')); return null; }
       if(!r.ok) throw new Error('staff link ' + r.status);
       /* The PATCH already linked the row on the server: remember it
          locally NOW. The old code only set m.authUid after the
@@ -515,7 +529,12 @@ function changeStaffRole(staffId, newRole, sel){
     if(branchId) m.branchId = branchId;
     save(); renderSettingsForm(); toast(t('staff.roleChanged'));
   }).catch(function(e){
-    toast(rpcErrorMessage(e) || t('login.failed'));
+    /* 'cashier needs a branch' is the server telling us the role
+       change needs a branch the row does not have — say so plainly
+       (L14) instead of the raw English. */
+    const msg = rpcErrorMessage(e) || '';
+    if(msg.indexOf('cashier needs a branch') >= 0){ toast(t('staff.branchRequired')); }
+    else toast(msg || t('login.failed'));
     renderSettingsForm(); /* put the select back to the true role */
   });
 }
@@ -597,8 +616,10 @@ function openStaffForm(){
     /* A cashier must have a branch (the server CHECK enforces it too);
        the form must not let an owner create one and fail mysteriously. */
     if(role === 'Cashier' && !branchId){ toast(t('common.required')); return; }
-    DB.staff.push({ id: uid('s'), name: name, role: role, email: email, active: true, branchId: branchId, authUid: '' });
-    save(); closeModal(); renderSettingsForm();
+    const newStaff = { id: uid('s'), name: name, role: role, email: email, active: true, branchId: branchId, authUid: '' };
+    DB.staff.push(newStaff);
+    save([{ op: 'upsert', table: 'staff', row: newStaff, payload: toStaffRow(newStaff) }]);
+    closeModal(); renderSettingsForm();
     if(email) toast(t('staff.linkHint', {email: email}));
     else toast(t('staff.saved'));
   });
@@ -616,7 +637,11 @@ function saveSettings(){
      empty means "use the shop code". Changing it affects the NEXT invoice
      only — the sequence number never resets. */
   DB.settings.invoicePrefix = (document.getElementById('setInvoicePrefix').value || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
-  save(); applyLang(); toast(t('settings.saved'));
+  /* Stage 5b: settings are one app_settings row (keyed by shop) — the
+     upsert carries the store-shaped row so the store and the outbox
+     agree. */
+  save([{ op: 'upsert', table: 'app_settings', row: Object.assign({ shopId: activeShopId || 'local' }, DB.settings), payload: toAppSettingsRow(DB), conflict: 'shop_id', rowId: activeShopId }]);
+  applyLang(); toast(t('settings.saved'));
 }
 
 /* ================= init ================= */

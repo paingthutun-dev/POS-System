@@ -53,12 +53,21 @@ function seedData(){
     {id:'m4', productId:'p5', type:'stock_in', quantity:20, previousStock:18, newStock:38, reference:'STK-26041', note:'Supplier delivery', createdAt:atDay(5,10,0)},
     {id:'m5', productId:'p3', type:'adjust_in', quantity:1, previousStock:5, newStock:6, reference:'ADJ-26009', note:'Count correction', createdAt:atDay(4,10,0)}
   ];
-  return {
+  const db = {
     settings: { storeName:'Mercury Mobile Accessories', address:'Central Bangkok', phone:'02-555-0188', currency:'THB', lang:'my', taxRate:7, receiptSize:'80mm', invoicePrefix:'' },
     products: products, customers: customers, staff: staff, orders: orders, expenses: expenses, movements: movements, refunds: [], refundItems: [],
-    suppliers: [], purchaseOrders: [], purchaseOrderItems: [],
-    nextOrderSeq: 5
+    suppliers: [], purchaseOrders: [], purchaseOrderItems: []
   };
+  /* Never synced: stamp every seed row dirty (base null), exactly like
+     the migration does — otherwise the first pull's stale drop-absent
+     deletes the seed as "not on the server" and the first flush never
+     re-sends it (enqueueDirtyRows only sees _dirty rows). */
+  [products, customers, staff, orders, expenses, movements].forEach(function(rows){
+    rows.forEach(function(r){ r._base_updated_at = null; r._dirty = 1; });
+  });
+  db.settings._base_updated_at = null;
+  db.settings._dirty = 1;
+  return db;
 }
 
 /* Collections added after the first release (suppliers, purchase orders)
@@ -80,11 +89,276 @@ function persistLocal(){
   try{ localStorage.setItem(KEY, JSON.stringify(DB)); }catch(e){}
 }
 
-function save(){
-  persistLocal();
-  schedulePush();
-  retryPendingPhotos(); /* a pending photo upload is retried on the next save when online */
+/* ================= Stage 5b — IndexedDB (Dexie) + outbox ================= */
+/* The local database. The in-memory DB object stays the render source;
+   these stores are where it is persisted (one row at a time — no more
+   whole-blob rewrites) and where the outbox queue lives. Store names are
+   the server table names; rows are the LOCAL camelCase shape plus two
+   local-only fields that are never sent to the server: _base_updated_at
+   (the server updated_at as of the last pull — the conflict detector)
+   and _dirty (1 = changed locally since the last flush). */
+const DEXIE_VERSION = '4.0.7'; /* vendored dexie.min.js, same directory */
+let USE_IDB = false;           /* false until the migration has run (or failed, = localStorage fallback) */
+let idbMigrationDone = false;
+
+const idb = new Dexie('posHtmlDb');
+idb.version(1).stores({
+  products: 'id, category, _dirty',
+  categories: 'id',
+  customers: 'id, _dirty',
+  staff: 'id, authUid, _dirty',
+  suppliers: 'id, _dirty',
+  branches: 'id',
+  orders: 'id, status, createdAt',
+  order_items: 'id, orderId',
+  payments: 'id, orderId',
+  expenses: 'id, branchId, _dirty',
+  inventory_movements: 'id, productId, createdAt',
+  stock_balances: 'id, [branchId+productId]',
+  purchase_orders: 'id, supplierId, status, _dirty',
+  purchase_order_items: 'id, purchaseOrderId, _dirty',
+  refunds: 'id, orderId, status',
+  refund_items: 'id, refundId',
+  shops: 'id',
+  shop_members: '[shopId+userId], userId',
+  profiles: 'id',
+  app_settings: 'shopId',
+  audit_logs: 'id, [shopId+createdAt]',
+  outbox: '++seq, status, shopId, createdAt',
+  tombstones: '[table+rowId], deletedAt, shopId',
+  sync_meta: 'name',
+  sync_log: '++id, createdAt, status',
+  conflicts: '++id, createdAt, table'
+});
+
+/* Local array name <-> store name. Orders embed their items locally
+   (no order_items array); movements live in DB.movements. */
+const STORE_FOR_ARRAY = { products:'products', customers:'customers', staff:'staff', orders:'orders', expenses:'expenses', movements:'inventory_movements', refunds:'refunds', refundItems:'refund_items', suppliers:'suppliers', purchaseOrders:'purchase_orders', purchaseOrderItems:'purchase_order_items' };
+const ARRAY_FOR_STORE = { products:'products', customers:'customers', staff:'staff', orders:'orders', expenses:'expenses', inventory_movements:'movements', refunds:'refunds', refund_items:'refundItems', suppliers:'suppliers', purchase_orders:'purchaseOrders', purchase_order_items:'purchaseOrderItems' };
+
+/* A Dexie write that ran out of device storage must never be silent:
+   the user is told plainly and the change is logged, never dropped
+   without a word. */
+function handleIdbError(e){
+  const msg = (e && (e.name || e.message)) || '';
+  if(/QuotaExceeded/i.test(msg) || (e && e.name === 'QuotaExceededError')){
+    toast(t('sync.quota'));
+    logSyncEvent(null, 'quota', String(msg).slice(0, 200));
+  } else {
+    console.warn('[idb] write failed', e);
+  }
 }
+
+/* Open the database. Resolves true when IndexedDB works on this device,
+   false when it does not (private mode, disabled storage, corrupt DB) —
+   the app then keeps working on the localStorage path. */
+function openIdb(){
+  if(!window.Dexie) return Promise.resolve(false);
+  return idb.open().then(function(){ USE_IDB = true; return true; }).catch(function(e){
+    console.warn('[idb] open failed, staying on localStorage', e);
+    USE_IDB = false;
+    return false;
+  });
+}
+
+/* One-time migration: localStorage posHtml.v1 -> IndexedDB. Runs once,
+   before the first sync. Every imported row gets _base_updated_at = null
+   and _dirty = 1 (never delta-synced — the first flush re-sends the
+   dirty rows as upserts after the pull). The Stage-4 held-sale outbox
+   (posHtmlOutbox.v1) is adopted as Dexie outbox rpc entries, so a sale
+   held offline before this version still flushes. On any mismatch the
+   transaction rolls back, USE_IDB stays false and the app keeps working
+   on localStorage with a toast; the migration retries on the next open.
+   Returns a promise of true (migrated or nothing to migrate) / false. */
+function migrateLocalToIdb(){
+  return idb.sync_meta.get('migration').then(function(done){
+    if(done){ idbMigrationDone = true; return true; }
+    const blob = load();
+    const held = loadOutbox();
+    if(!blob && !held.length){
+      return idb.sync_meta.put({ name: 'migration', at: Date.now(), counts: null, skipped: true }).then(function(){ idbMigrationDone = true; return true; });
+    }
+    const counts = {};
+    const db = blob || seedData();
+    const stamp = function(rows){ return (rows || []).map(function(r){ const c = Object.assign({}, r); c._base_updated_at = null; c._dirty = 1; return c; }); };
+    return idb.transaction('rw', idb.tables, function(){
+      const puts = [];
+      Object.keys(STORE_FOR_ARRAY).forEach(function(arr){
+        const store = STORE_FOR_ARRAY[arr];
+        const rows = stamp(db[arr] || []);
+        counts[arr] = rows.length;
+        if(rows.length) puts.push(idb.table(store).bulkPut(rows));
+      });
+      /* Settings: one row, keyed by the active shop (or 'local' before
+         the first sign-in — the pull re-keys it to the shop). */
+      const settingsRow = Object.assign({ shopId: (activeShopId || 'local') }, db.settings || {});
+      settingsRow._base_updated_at = null; settingsRow._dirty = 1;
+      puts.push(idb.table('app_settings').put(settingsRow));
+      counts.settings = 1;
+      /* Adopt the Stage-4 held sales (localStorage outbox) as real
+         outbox entries — same payload, same idempotency key. */
+      held.forEach(function(h){
+        puts.push(idb.table('outbox').add({ shop_id: activeShopId || null, branch_id: activeBranchId || null, op: 'rpc', table: null, row_id: null, payload: h.payload, rpc: 'complete_sale', idempotency_key: h.key, localOrderId: h.localOrderId || null, kind: 'sale', status: 'pending', attempts: 0, last_error: '', last_attempt_at: null, created_at: h.createdAt || Date.now() }));
+      });
+      counts.heldSales = held.length;
+      puts.push(idb.sync_meta.put({ name: 'migration', at: Date.now(), counts: counts }));
+      return Promise.all(puts);
+    }).then(function(){
+      /* Verify: counts per store vs the blob's array lengths. */
+      const checks = Object.keys(STORE_FOR_ARRAY).map(function(arr){
+        return idb.table(STORE_FOR_ARRAY[arr]).count().then(function(n){
+          if(n !== counts[arr]) throw new Error('migration count mismatch ' + arr + ': ' + n + ' != ' + counts[arr]);
+        });
+      });
+      return Promise.all(checks);
+    }).then(function(){
+      /* Keep the old blob as the rollback (.bak) until the first green
+         sync deletes it (sync.js: after the first successful post-
+         migration sync). The original key stays until then too. */
+      try{ localStorage.setItem(KEY + '.bak', localStorage.getItem(KEY) || JSON.stringify(db)); }catch(e){}
+      try{ localStorage.removeItem(OUTBOX_KEY); }catch(e){}
+      idbMigrationDone = true;
+      USE_IDB = true;
+      return true;
+    }).catch(function(e){
+      console.warn('[idb] migration failed, staying on localStorage', e);
+      USE_IDB = false;
+      toast(t('sync.migrationFailed'));
+      logSyncEvent(null, 'migration_failed', String((e && e.message) || e).slice(0, 200));
+      return false;
+    });
+  }).catch(function(){
+    USE_IDB = false;
+    return false;
+  });
+}
+
+/* Load the in-memory DB from the IndexedDB stores (after a successful
+   migration). Rows keep their _dirty / _base_updated_at fields. */
+function loadFromIdb(){
+  const reads = Object.keys(STORE_FOR_ARRAY).map(function(arr){
+    return idb.table(STORE_FOR_ARRAY[arr]).toArray().then(function(rows){ return [arr, rows]; });
+  });
+  return Promise.all(reads).then(function(pairs){
+    const db = { settings: null, products: [], customers: [], staff: [], orders: [], expenses: [], movements: [], refunds: [], refundItems: [], suppliers: [], purchaseOrders: [], purchaseOrderItems: [] };
+    pairs.forEach(function(p){ db[p[0]] = p[1]; });
+    return idb.table('app_settings').toArray().then(function(settingsRows){
+      const row = settingsRows.find(function(r){ return r.shopId === activeShopId; }) || settingsRows[0] || null;
+      /* Empty stores (fresh install, or a migration that found nothing):
+         null tells init() to fall back to localStorage / the demo seed. */
+      const hadRows = settingsRows.length > 0 || pairs.some(function(p){ return p[1].length > 0; });
+      if(!hadRows) return null;
+      if(row){ const s = Object.assign({}, row); delete s.shopId; delete s._base_updated_at; delete s._dirty; db.settings = s; }
+      if(!db.settings) db.settings = seedData().settings;
+      return ensureCollections(db);
+    });
+  });
+}
+
+/* Persist the whole in-memory DB to the stores (bare save() fallback and
+   the paths that replace the dataset: restore, demo reset, foreign-shop
+   discard, rekey). Rows already in DB are written as-is. */
+function idbPutAll(db){
+  db = db || DB;
+  if(!db) return Promise.resolve();
+  return idb.transaction('rw', idb.tables, function(){
+    const puts = [];
+    Object.keys(STORE_FOR_ARRAY).forEach(function(arr){
+      const rows = db[arr] || [];
+      puts.push(idb.table(STORE_FOR_ARRAY[arr]).clear().then(function(){ return rows.length ? idb.table(STORE_FOR_ARRAY[arr]).bulkPut(rows) : null; }));
+    });
+    const settingsRow = Object.assign({ shopId: (activeShopId || 'local') }, db.settings || {});
+    puts.push(idb.table('app_settings').put(settingsRow));
+    return Promise.all(puts);
+  });
+}
+
+/* Write changed rows to the stores + enqueue their outbox entries in ONE
+   transaction — a crash between the row write and the enqueue can never
+   happen. changes: [{op, table, row, rowId, payload, conflict, rpc,
+   args, idempotency_key, kind, localOrderId, localMovementId, reason}]
+   op: 'upsert' (store row + outbox upsert) | 'put' (store row only, a
+   server-confirmed mirror) | 'delete' (remove row + tombstone + outbox
+   delete) | 'rpc' (outbox rpc entry only) | 'reset' (outbox reset entry).
+   Bare save() (no changes) persists the whole DB — the mirror-write
+   sites (sale success, refund refresh, staff link) have no delta to
+   enqueue, but their rows must still reach the disk. */
+function save(changes){
+  if(!USE_IDB){
+    /* Migration failed / IndexedDB unavailable: local-only. The data is
+       safe in localStorage; the migration retries on the next open. */
+    persistLocal();
+    retryPendingPhotos();
+    return Promise.resolve();
+  }
+  if(!changes || !changes.length){
+    return idbPutAll().then(function(){ scheduleFlush(); retryPendingPhotos(); }).catch(function(e){ handleIdbError(e); });
+  }
+  return idb.transaction('rw', idb.tables, function(){
+    const ops = [];
+    changes.forEach(function(ch){
+      if(!ch) return;
+      if(ch.op === 'upsert' && ch.row){
+        /* Mark the LIVE row dirty too (not just the stored copy): the
+           pull's conflict check reads the in-memory row. */
+        ch.row._dirty = 1;
+        const row = Object.assign({}, ch.row);
+        ops.push(idb.table(ch.table).put(row));
+        ops.push(idb.table('outbox').add({ shop_id: activeShopId || null, branch_id: activeBranchId || null, op: 'upsert', table: ch.table, row_id: ch.rowId || row.id, payload: ch.payload || null, conflict: ch.conflict || 'id', rpc: null, idempotency_key: null, status: 'pending', attempts: 0, last_error: '', last_attempt_at: null, created_at: Date.now() }));
+      } else if(ch.op === 'upsert'){
+        /* Upsert with no local row (e.g. the stock_balances zero row
+           for a new product): nothing to store, just the outbox entry. */
+        ops.push(idb.table('outbox').add({ shop_id: activeShopId || null, branch_id: activeBranchId || null, op: 'upsert', table: ch.table, row_id: ch.rowId || null, payload: ch.payload || null, conflict: ch.conflict || 'id', rpc: null, idempotency_key: null, status: 'pending', attempts: 0, last_error: '', last_attempt_at: null, created_at: Date.now() }));
+      } else if(ch.op === 'put' && ch.row){
+        ops.push(idb.table(ch.table).put(Object.assign({}, ch.row)));
+      } else if(ch.op === 'delete'){
+        ops.push(idb.table(ch.table).delete(ch.rowId));
+        ops.push(idb.table('tombstones').put({ table: ch.table, rowId: String(ch.rowId), shopId: activeShopId || null, branchId: activeBranchId || null, deletedAt: new Date().toISOString(), deletedBy: authUid() }));
+        ops.push(idb.table('outbox').add({ shop_id: activeShopId || null, branch_id: activeBranchId || null, op: 'delete', table: ch.table, row_id: ch.rowId, payload: null, conflict: null, rpc: null, idempotency_key: null, status: 'pending', attempts: 0, last_error: '', last_attempt_at: null, created_at: Date.now() }));
+      } else if(ch.op === 'rpc'){
+        ops.push(idb.table('outbox').add({ shop_id: activeShopId || null, branch_id: activeBranchId || null, op: 'rpc', table: null, row_id: null, payload: ch.args || ch.payload || null, rpc: ch.rpc, idempotency_key: ch.idempotency_key || null, kind: ch.kind || null, localOrderId: ch.localOrderId || null, localMovementId: ch.localMovementId || null, localProductId: ch.localProductId || null, localBranchId: ch.localBranchId || null, localPoId: ch.localPoId || null, status: 'pending', attempts: 0, last_error: '', last_attempt_at: null, created_at: Date.now() }));
+      } else if(ch.op === 'reset'){
+        ops.push(idb.table('outbox').add({ shop_id: activeShopId || null, branch_id: activeBranchId || null, op: 'reset', table: null, row_id: null, payload: { reason: ch.reason || 'restore' }, rpc: null, idempotency_key: null, status: 'pending', attempts: 0, last_error: '', last_attempt_at: null, created_at: Date.now() }));
+      }
+    });
+    return Promise.all(ops);
+  }).then(function(){
+    /* Await the reservation rebuild before resolving: callers that render
+       after save() (e.g. the sale path) must see the fresh cache, or the
+       grid shows the pre-sale stock while the receipt is open. */
+    return updateReservationCache().then(function(){
+      scheduleFlush();
+      retryPendingPhotos();
+    });
+  }).catch(function(e){ handleIdbError(e); });
+}
+
+/* ================= local reservation (design §9) ================= */
+/* Displayed availability = stock − Σ quantities of this device's PENDING
+   complete_sale entries. The reservation is DERIVED from the outbox, not
+   stored — restarting the app rebuilds it exactly. Kept in memory for
+   the sync render path; rebuilt from the outbox at boot and after every
+   enqueue / flush change. */
+let pendingReservations = {}; /* productId -> qty reserved */
+function rebuildReservations(){
+  if(!USE_IDB) return Promise.resolve();
+  return idb.table('outbox').where('status').equals('pending').toArray().then(function(entries){
+    const map = {};
+    entries.forEach(function(e){
+      if(e.op === 'rpc' && e.rpc === 'complete_sale' && e.payload && Array.isArray(e.payload.p_items)){
+        e.payload.p_items.forEach(function(it){
+          if(it.product_id) map[it.product_id] = (map[it.product_id] || 0) + (Number(it.quantity) || 0);
+        });
+      }
+    });
+    pendingReservations = map;
+  }).catch(function(){ pendingReservations = {}; });
+}
+function updateReservationCache(){ return rebuildReservations(); }
+function reservedQty(productId){ return pendingReservations[productId] || 0; }
+/* Available stock for display / add-to-cart: the ledger stock minus what
+   this device's pending sales already claimed. */
+function availableStock(p){ return Math.max(0, (p ? (p.stock || 0) : 0) - reservedQty(p ? p.id : null)); }
 
 function load(){
   try{
@@ -104,8 +378,9 @@ const SB_URL = 'https://lvvulqjawnowqhiulmow.supabase.co';
 const SB_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imx2dnVscWphd25vd3FoaXVsbW93Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTU1MzU2MDksImV4cCI6MjExMTExMTYwOX0.nB-3sc9m938ZC6tex0xUsOB69hQyj3dwmb9v2deavFA';
 
 /* Tables the pull fetches (server-owned tables are READ here — the app
-   never writes them; see sync.js pushCloud). 'movements' is gone: the
-   table was renamed to inventory_movements in Stage 4 (04o). */
+   never writes them directly; writes go through the outbox in sync.js).
+   'movements' is gone: the table was renamed to inventory_movements in
+   Stage 4 (04o). */
 /* Refunds are server-owned like orders and inventory_movements (Stage 5a):
    the app pulls them for display and never writes them — refunds are
    created only through the RPCs in refunds.js. */
@@ -129,7 +404,14 @@ function sbRpc(fn, params){
     if(r.status === 401) handleAuthError(401);
     else if(r.status === 403) handleAuthError(403);
     if(!r.ok) return r.text().then(function(t){ throw new Error('rpc ' + fn + ' ' + r.status + ' ' + (t || '')); });
-    return r.json();
+    /* Void RPCs (suspend_member, reactivate_member, set_member_role,
+       …) answer 204 No Content with an EMPTY body — r.json() on that
+       throws "Unexpected end of JSON input" even though the change
+       already committed (2026-11-29: every Suspend/Reactivate tap
+       errored this way while the server had already flipped the
+       row). Read text first; an empty body means success with no
+       value. */
+    return r.text().then(function(t){ return t ? JSON.parse(t) : null; });
   });
 }
 
@@ -137,21 +419,44 @@ function sbRpc(fn, params){
    fallback: if the shop is not resolved (offline, or resolution failed),
    the pull fails closed — the app keeps its local data and never fetches
    rows it has no right to see. */
-function sbGet(table){
-  if(!authSession) return Promise.reject(new Error('no session'));
-  return ensureShop().then(function(shopId){
-    if(!shopId) throw new Error('no shop resolved');
-    /* Cashiers read the products_public view, never the products table:
-       the view has no cost_price column, so nothing downstream can leak
-       it. The view carries shop_id, so the same shop filter applies. */
-    const source = (table === 'products' && !can('cost_prices')) ? 'products_public' : table;
-    return fetch(SB_URL + '/rest/v1/' + source + '?select=*&order=id&limit=1000&shop_id=eq.' + encodeURIComponent(shopId), { headers: sbHeaders(false) })
+/* Page a PostgREST list until a short page. One response caps at
+   1000 rows (C-3) and nothing in the app paged before 1.0.20, so a
+   busy shop's oldest orders silently vanished from the local mirror.
+   `order` must make the paging stable — callers pass it in the URL. */
+function fetchPagedJson(url){
+  function page(offset){
+    return fetch(url + '&limit=1000&offset=' + offset, { headers: sbHeaders(false) })
       .then(function(r){
         if(r.status === 401){ handleAuthError(401); throw new Error('sb 401'); }
         if(r.status === 403){ handleAuthError(403); throw new Error('sb 403'); }
         if(!r.ok) throw new Error('sb ' + r.status);
         return r.json();
+      }).then(function(rows){
+        rows = rows || [];
+        if(rows.length < 1000) return rows;
+        if(offset === 0) console.warn('paging ' + url.split('?')[0] + ' past 1000 rows');
+        return page(offset + 1000).then(function(rest){ return rows.concat(rest); });
       });
+  }
+  return page(0);
+}
+
+/* Upsert rows, asking PostgREST for the written rows back
+   (Prefer: return=representation) so the caller can read the server's
+   updated_at for the _base_updated_at bookkeeping. Returns a promise of
+   the written rows (or [] when the server answers minimal). */
+function sbUpsertReturn(table, rows, conflict){
+  if(!authSession) return Promise.resolve([]);
+  if(!rows.length) return Promise.resolve([]);
+  return fetch(SB_URL + '/rest/v1/' + table + '?on_conflict=' + encodeURIComponent(conflict || 'id'), {
+    method: 'POST',
+    headers: Object.assign(sbHeaders(true), { 'Prefer': 'resolution=merge-duplicates,return=representation' }),
+    body: JSON.stringify(rows)
+  }).then(function(r){
+    if(r.status === 401){ handleAuthError(401); throw new Error('sb 401'); }
+    if(r.status === 403){ handleAuthError(403); throw new Error('sb 403'); }
+    if(!r.ok) return r.text().then(function(t){ throw new Error('sb ' + r.status + ' ' + (t || '').slice(0, 200)); });
+    return r.text().then(function(t){ try{ return t ? JSON.parse(t) : []; }catch(e){ return []; } });
   });
 }
 
@@ -179,6 +484,37 @@ function sbUpsert(table, rows, conflict){
    SQL is run. */
 
 let PHOTO_SUPPORTED = true;
+
+/* Products upsert with the written rows back (see sbUpsertReturn). */
+function sbUpsertProductsReturn(rows){
+  if(!authSession) return Promise.resolve([]);
+  if(!rows.length) return Promise.resolve([]);
+  const send = function(list){
+    return fetch(SB_URL + '/rest/v1/products?on_conflict=id', {
+      method: 'POST',
+      headers: Object.assign(sbHeaders(true), { 'Prefer': 'resolution=merge-duplicates,return=representation' }),
+      body: JSON.stringify(list)
+    });
+  };
+  const stripPhoto = function(list){ return list.map(function(r){ const c = Object.assign({}, r); delete c.photo; return c; }); };
+  const parse = function(r){
+    if(r.status === 401){ handleAuthError(401); throw new Error('sb 401'); }
+    if(r.status === 403){ handleAuthError(403); throw new Error('sb 403'); }
+    if(!r.ok) return r.text().then(function(t){ throw new Error('sb ' + r.status + ' ' + (t || '').slice(0, 200)); });
+    return r.text().then(function(t){ try{ return t ? JSON.parse(t) : []; }catch(e){ return []; } });
+  };
+  if(!PHOTO_SUPPORTED) return send(stripPhoto(rows)).then(parse);
+  return send(rows).then(function(r){
+    if(r.ok) return parse(r);
+    return r.text().then(function(txt){
+      if(r.status === 400 && txt && txt.indexOf('photo') >= 0){
+        PHOTO_SUPPORTED = false;
+        return send(stripPhoto(rows)).then(parse);
+      }
+      throw new Error('sb ' + r.status + ' ' + (txt || '').slice(0, 200));
+    });
+  });
+}
 
 function sbUpsertProducts(rows){
   if(!authSession) return Promise.resolve();
@@ -210,13 +546,6 @@ function sbUpsertProducts(rows){
   });
 }
 
-function sbDelete(table, id){
-  if(!authSession || !activeShopId) return;
-  fetch(SB_URL + '/rest/v1/' + table + '?id=eq.' + encodeURIComponent(id) + '&shop_id=eq.' + encodeURIComponent(activeShopId), {
-    method: 'DELETE',
-    headers: Object.assign(sbHeaders(false), { 'Prefer': 'return=minimal' })
-  }).catch(function(){});
-}
 /* Product photos in Supabase Storage (bucket `product-photos`, public).
    Setup the user runs once (dashboard + SQL):
      1. Dashboard → Storage → New bucket `product-photos`, Public.
@@ -273,9 +602,10 @@ function uploadProductPhoto(p){
     if(oldPath && oldPath !== path) sbStorageDelete(oldPath);
     p.photo = storagePhotoUrl(path);
     p.photoPending = '';
-    persistLocal();
+    /* The new photo URL is a product change: persist + enqueue the
+       product upsert (the flush sends it). */
+    save([{ op: 'upsert', table: 'products', row: p, payload: toProductRow(p) }]);
     if(curView === 'pos' || curView === 'products' || curView === 'inventory') renderCurrent();
-    schedulePush();
     return true;
   }).catch(function(){ return false; })
   .then(function(ok){ delete photoUploading[p.id]; return ok; });
@@ -311,7 +641,12 @@ function withShop(row, branchScoped){
   const u = authUid();
   if(u) row.owner_id = u;
   if(activeShopId) row.shop_id = activeShopId;
-  if(branchScoped && activeBranchId) row.branch_id = activeBranchId;
+  /* Branch is stamped only when the row does not already carry one.
+     Before 1.0.20 every push re-stamped the CURRENT branch, so an
+     expense or PO created on branch A silently moved to branch B
+     when edited while on B. Rows keep their own branch; new rows
+     (no branch yet) still get the current one. */
+  if(branchScoped && activeBranchId && !row.branch_id) row.branch_id = activeBranchId;
   row.updated_at = new Date().toISOString();
   return row;
 }
@@ -331,7 +666,7 @@ function toStaffRow(m){ return withShop({ id:m.id, name:m.name, role:m.role, ema
 
 function toOrderRow(o){ return withShop({ id:o.id, order_number:o.orderNumber, customer_id:o.customerId || null, cashier:o.cashier || null, staff_id:o.staffId || null, subtotal:o.subtotal || 0, discount:o.discount || 0, tax:o.tax || 0, total:o.total || 0, payment_method:o.paymentMethod || null, amount_received:o.amountReceived || 0, change_amount:o.changeAmount || 0, status:o.status || 'Completed', items:o.items || [], created_at:toISO(o.createdAt) }, true); }
 
-function toExpenseRow(e){ return withShop({ id:e.id, name:e.name, category:e.category, amount:e.amount || 0, payment_method:e.paymentMethod || null, note:e.note || null, date:toISO(e.date) }, true); }
+function toExpenseRow(e){ return withShop({ id:e.id, name:e.name, category:e.category, amount:e.amount || 0, payment_method:e.paymentMethod || null, note:e.note || null, date:toISO(e.date), branch_id:(e.branchId || null) }, true); }
 
 /* The local mirror of inventory_movements (server-owned): the app reads
    it for display and never writes it — stock changes go through the RPCs.
@@ -340,7 +675,7 @@ function toMovementRow(m){ return withShop({ id:m.id, product_id:m.productId, ty
 
 function toSupplierRow(s){ return dropCols(withShop({ id:s.id, name:s.name, phone:s.phone || null, email:s.email || null, address:s.address || null, notes:s.notes || null, active:(s.active !== false) }, false), ['owner_id']); }
 
-function toPurchaseOrderRow(po){ return dropCols(withShop({ id:po.id, po_number:po.poNumber, supplier_id:(po.supplierId || null), status:po.status || 'draft', order_date:toISO(po.orderDate), expected_date:(po.expectedDate || null), received_date:(po.receivedDate ? toISO(po.receivedDate) : null), total:po.total || 0, notes:po.notes || null, created_by:(po.createdBy || null) }, true), ['owner_id']); }
+function toPurchaseOrderRow(po){ return dropCols(withShop({ id:po.id, po_number:po.poNumber, supplier_id:(po.supplierId || null), status:po.status || 'draft', order_date:toISO(po.orderDate), expected_date:(po.expectedDate || null), received_date:(po.receivedDate ? toISO(po.receivedDate) : null), total:po.total || 0, notes:po.notes || null, created_by:(po.createdBy || null), branch_id:(po.branchId || null) }, true), ['owner_id']); }
 
 function toPurchaseOrderItemRow(it){ return dropCols(withShop({ id:it.id, purchase_order_id:it.purchaseOrderId, product_id:it.productId || null, product_name:it.productName, quantity:it.quantity || 0, unit_cost:it.unitCost || 0, received_qty:it.receivedQty || 0, line_total:it.lineTotal || 0 }, false), ['owner_id', 'updated_at']); }
 
@@ -356,7 +691,6 @@ function dropCols(row, keys){ keys.forEach(function(k){ delete row[k]; }); retur
    shop_id — upserted on shop_id, so no id is needed). The legacy `settings`
    table is frozen: the app never writes it again. No next_order_seq here —
    app_settings has no such column, and order numbers come from the server. */
-
 function toAppSettingsRow(db){ const s = db.settings; return { shop_id: activeShopId, store_name:s.storeName, address:s.address || null, phone:s.phone || null, currency:s.currency || 'THB', lang:s.lang || 'my', tax_rate:(s.taxRate == null ? 0 : s.taxRate), receipt_size:s.receiptSize || '80mm', invoice_prefix:((s.invoicePrefix || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6) || null), updated_at:new Date().toISOString() }; }
 
 /* Supabase row (snake_case) -> local (camelCase) */
@@ -373,51 +707,17 @@ function fromRefundRow(r){ return { id:r.id, shopId:r.shop_id || '', kind:r.kind
 
 function fromRefundItemRow(r){ return { id:r.id, refundId:r.refund_id || '', orderItemId:r.order_item_id || '', productId:r.product_id || null, productName:r.product_name || '', quantity:Number(r.quantity) || 0, unitPrice:Number(r.unit_price) || 0, lineTotal:Number(r.line_total) || 0 }; }
 
-function fromExpenseRow(r){ return { id:r.id, name:r.name, category:r.category, amount:Number(r.amount) || 0, paymentMethod:r.payment_method || '', note:r.note || '', date:fromTS(r.date) }; }
+function fromExpenseRow(r){ return { id:r.id, name:r.name, category:r.category, amount:Number(r.amount) || 0, paymentMethod:r.payment_method || '', note:r.note || '', date:fromTS(r.date), branchId:r.branch_id || null }; }
 
 function fromMovementRow(r){ return { id:r.id, productId:r.product_id, type:r.type, quantity:Number(r.quantity) || 0, previousStock:(r.previous_stock == null ? null : Number(r.previous_stock)), newStock:(r.new_stock == null ? null : Number(r.new_stock)), reference:r.reference || '', note:r.note || '', staffId:r.staff_id || null, unitCost:(r.unit_cost == null ? null : Number(r.unit_cost)), relatedMovementId:r.related_movement_id || null, createdAt:fromTS(r.created_at) }; }
 
 function fromSupplierRow(r){ return { id:r.id, name:r.name, phone:r.phone || '', email:r.email || '', address:r.address || '', notes:r.notes || '', active:(r.active !== false) }; }
 
-function fromPurchaseOrderRow(r){ return { id:r.id, poNumber:r.po_number, supplierId:r.supplier_id || null, status:r.status || 'draft', orderDate:fromTS(r.order_date), expectedDate:(r.expected_date || ''), receivedDate:(r.received_date ? fromTS(r.received_date) : null), total:Number(r.total) || 0, notes:r.notes || '', createdBy:r.created_by || null }; }
+function fromPurchaseOrderRow(r){ return { id:r.id, poNumber:r.po_number, supplierId:r.supplier_id || null, status:r.status || 'draft', orderDate:fromTS(r.order_date), expectedDate:(r.expected_date || ''), receivedDate:(r.received_date ? fromTS(r.received_date) : null), total:Number(r.total) || 0, notes:r.notes || '', createdBy:r.created_by || null, branchId:r.branch_id || null }; }
 
 function fromPurchaseOrderItemRow(r){ return { id:r.id, purchaseOrderId:r.purchase_order_id, productId:r.product_id || null, productName:r.product_name, quantity:Number(r.quantity) || 0, unitCost:Number(r.unit_cost) || 0, receivedQty:Number(r.received_qty) || 0, lineTotal:Number(r.line_total) || 0 }; }
 
-function cloudHasRows(cloud){
-  /* app_settings does not count: it is a singleton config row (created by
-     create_shop / the migration), not shop data. A new shop's cloud holds
-     only app_settings — that is still "empty", and the local demo seed is
-     pushed up. */
-  return SB_TABLES.some(function(tb){ return tb !== 'app_settings' && cloud[tb] && cloud[tb].length > 0; });
-}
-
-function cloudToLocal(cloud){
-  /* The shop's settings row in app_settings (keyed by shop_id); fall back
-     to the first row, then to the local settings. */
-  const s = (cloud.app_settings && (cloud.app_settings.find(function(r){ return r.shop_id === activeShopId; }) || cloud.app_settings[0])) || null;
-  return {
-    settings: s ? { storeName:s.store_name || '', address:s.address || '', phone:s.phone || '', currency:s.currency || 'THB', lang:s.lang || 'my', taxRate:Number(s.tax_rate) || 0, receiptSize:s.receipt_size || '80mm', invoicePrefix:(s.invoice_prefix || '') }
-                : { storeName:DB.settings.storeName, address:DB.settings.address, phone:DB.settings.phone, currency:DB.settings.currency, lang:DB.settings.lang, taxRate:DB.settings.taxRate, receiptSize:DB.settings.receiptSize, invoicePrefix:(DB.settings.invoicePrefix || '') },
-    products: cloud.products.map(function(r){
-      const pr = fromProductRow(r);
-      /* A photo still waiting to upload (offline, or bucket not set up yet)
-         lives only on this device — carry it over the pull so the retry on
-         app start can still upload it. The cloud URL (if any) stays in
-         pr.photo and is replaced once the pending upload succeeds. */
-      const local = DB && DB.products ? DB.products.find(function(x){ return x.id === pr.id; }) : null;
-      if(local && local.photoPending) pr.photoPending = local.photoPending;
-      return pr;
-    }),
-    customers: cloud.customers.map(fromCustomerRow),
-    staff: cloud.staff.map(fromStaffRow),
-    orders: cloud.orders.map(fromOrderRow),
-    expenses: cloud.expenses.map(fromExpenseRow),
-    movements: (cloud.inventory_movements || []).map(fromMovementRow),
-    suppliers: (cloud.suppliers || []).map(fromSupplierRow),
-    purchaseOrders: (cloud.purchase_orders || []).map(fromPurchaseOrderRow),
-    purchaseOrderItems: (cloud.purchase_order_items || []).map(fromPurchaseOrderItemRow),
-    refunds: (cloud.refunds || []).map(fromRefundRow),
-    refundItems: (cloud.refund_items || []).map(fromRefundItemRow),
-    nextOrderSeq: (typeof DB.nextOrderSeq === 'number' ? DB.nextOrderSeq : 5)
-  };
-}
+/* Stage 5b: cloudHasRows / cloudToLocal (the cloud-wins whole-database
+   replace) are deleted. The pull MERGES now — see sync.js pullAll /
+   mergeTable. Nothing in the app may replace the local database with
+   the cloud copy any more (audit C-1). */

@@ -296,6 +296,12 @@ body.logged-out .scan-wrap{display:none!important}
 .pending-banner strong{display:block;font-size:15px;margin-bottom:2px}
 .pending-banner p{margin:0;font-size:13px;line-height:1.45}
 html.dark .pending-banner{background:#451a03;color:#fcd34d;border-color:#92400e}
+/* Stage 5b sync status: the POS ⋯ menu first row and the Dashboard
+   failed banner. Same amber treatment as the pending-sale banner. */
+.sync-line{display:block;width:100%;text-align:left;background:transparent;border:0;border-bottom:1px solid var(--border);padding:10px 12px;font-size:13px;font-weight:600;color:var(--dim);cursor:pointer}
+.sync-line.is-fail{color:var(--danger)}
+.sync-banner{background:#fef3c7;color:#92400e;border:1px solid #fcd34d;border-radius:12px;padding:10px 14px;margin:0 0 14px;text-align:center;font-size:13px;font-weight:600;cursor:pointer}
+html.dark .sync-banner{background:#451a03;color:#fcd34d;border-color:#92400e}
 /* Stage 5a refunds: the VOID stamp on a voided sale receipt, and the
    refund history block under a sale receipt. */
 .void-mark{text-align:center;color:var(--danger);font-weight:800;font-size:15px;letter-spacing:.08em;text-transform:uppercase;border:2px solid var(--danger);border-radius:8px;padding:6px;margin:10px 0}
