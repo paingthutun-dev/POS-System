@@ -102,7 +102,11 @@ let USE_IDB = false;           /* false until the migration has run (or failed, 
 let idbMigrationDone = false;
 
 const idb = new Dexie('posHtmlDb');
-idb.version(1).stores({
+/* 1.0.23 (LATENT-9): version 2 — the outbox indexes named shopId /
+   createdAt, fields no entry ever carries (writers use shop_id /
+   created_at), so those indexes were permanently empty. Dexie applies
+   an index-only version bump automatically on open. */
+idb.version(2).stores({
   products: 'id, category, _dirty',
   categories: 'id',
   customers: 'id, _dirty',
@@ -124,7 +128,7 @@ idb.version(1).stores({
   profiles: 'id',
   app_settings: 'shopId',
   audit_logs: 'id, [shopId+createdAt]',
-  outbox: '++seq, status, shopId, createdAt',
+  outbox: '++seq, status, shop_id, created_at',
   tombstones: '[table+rowId], deletedAt, shopId',
   sync_meta: 'name',
   sync_log: '++id, createdAt, status',
@@ -140,11 +144,18 @@ const ARRAY_FOR_STORE = { products:'products', customers:'customers', staff:'sta
    the user is told plainly and the change is logged, never dropped
    without a word. */
 function handleIdbError(e){
+  /* 1.0.23 (LATENT-5): a failed Dexie write used to resolve as if the
+     save had succeeded (the callers never see the error) — and only a
+     quota failure was even told to the user. Any write failure is now
+     named on screen and in the sync log, so a diverging in-memory DB
+     is never silent. */
   const msg = (e && (e.name || e.message)) || '';
   if(/QuotaExceeded/i.test(msg) || (e && e.name === 'QuotaExceededError')){
     toast(t('sync.quota'));
     logSyncEvent(null, 'quota', String(msg).slice(0, 200));
   } else {
+    toast(t('sync.failed'));
+    logSyncEvent(null, 'idb_error', String(msg).slice(0, 200));
     console.warn('[idb] write failed', e);
   }
 }
@@ -198,10 +209,12 @@ function migrateLocalToIdb(){
       /* Adopt the Stage-4 held sales (localStorage outbox) as real
          outbox entries — same payload, same idempotency key. */
       held.forEach(function(h){
-        puts.push(idb.table('outbox').add({ shop_id: activeShopId || null, branch_id: activeBranchId || null, op: 'rpc', table: null, row_id: null, payload: h.payload, rpc: 'complete_sale', idempotency_key: h.key, localOrderId: h.localOrderId || null, kind: 'sale', status: 'pending', attempts: 0, last_error: '', last_attempt_at: null, created_at: h.createdAt || Date.now() }));
+        /* 1.0.23 (LATENT-4): the fallback writer (save(), !USE_IDB) can
+           also hold movement RPCs — adopt them as their own rpc/kind,
+           not as complete_sale. */
+        puts.push(idb.table('outbox').add({ shop_id: activeShopId || null, branch_id: activeBranchId || null, op: 'rpc', table: null, row_id: null, payload: h.payload, rpc: h.rpc || 'complete_sale', idempotency_key: h.key, localOrderId: h.localOrderId || null, localMovementId: h.localMovementId || null, kind: h.kind || 'sale', status: 'pending', attempts: 0, last_error: '', last_attempt_at: null, created_at: h.createdAt || Date.now() }));
       });
       counts.heldSales = held.length;
-      puts.push(idb.sync_meta.put({ name: 'migration', at: Date.now(), counts: counts }));
       return Promise.all(puts);
     }).then(function(){
       /* Verify: counts per store vs the blob's array lengths. */
@@ -211,6 +224,13 @@ function migrateLocalToIdb(){
         });
       });
       return Promise.all(checks);
+    }).then(function(){
+      /* 1.0.23 (LATENT-2): the 'migration' marker used to be written
+         INSIDE the transaction, before this verification — a failed
+         verification left the marker behind, so the next open loaded
+         the incomplete IndexedDB copy and never retried. The marker is
+         written only after the counts verify. */
+      return idb.sync_meta.put({ name: 'migration', at: Date.now(), counts: counts });
     }).then(function(){
       /* Keep the old blob as the rollback (.bak) until the first green
          sync deletes it (sync.js: after the first successful post-
@@ -243,7 +263,13 @@ function loadFromIdb(){
     const db = { settings: null, products: [], customers: [], staff: [], orders: [], expenses: [], movements: [], refunds: [], refundItems: [], suppliers: [], purchaseOrders: [], purchaseOrderItems: [] };
     pairs.forEach(function(p){ db[p[0]] = p[1]; });
     return idb.table('app_settings').toArray().then(function(settingsRows){
-      const row = settingsRows.find(function(r){ return r.shopId === activeShopId; }) || settingsRows[0] || null;
+      /* 1.0.23 (LATENT-3): at boot activeShopId is null (the shop is
+         resolved after init), so the find always missed and
+         settingsRows[0] — an arbitrary shop's row — was used. Prefer
+         the saved shop id; only fall back to the single row when there
+         is exactly one shop's settings on the device. */
+      const wantShop = activeShopId || loadLocalShopId();
+      const row = settingsRows.find(function(r){ return r.shopId === wantShop; }) || (settingsRows.length === 1 ? settingsRows[0] : null);
       /* Empty stores (fresh install, or a migration that found nothing):
          null tells init() to fall back to localStorage / the demo seed. */
       const hadRows = settingsRows.length > 0 || pairs.some(function(p){ return p[1].length > 0; });
@@ -287,6 +313,20 @@ function save(changes){
   if(!USE_IDB){
     /* Migration failed / IndexedDB unavailable: local-only. The data is
        safe in localStorage; the migration retries on the next open. */
+    /* 1.0.23 (LATENT-4): rpc entries used to vanish here — no outbox
+       entry was ever created, so a Pending sale had no flush path.
+       Hold them in the legacy outbox key (the migration adopts it, now
+       for any rpc kind, not just sales). Upsert/delete rows are already
+       in the localStorage blob and re-stamp _dirty on migration. */
+    (changes || []).forEach(function(ch){
+      if(!ch || ch.op !== 'rpc') return;
+      try{
+        const raw = JSON.parse(localStorage.getItem(OUTBOX_KEY) || 'null');
+        const d = (raw && Array.isArray(raw.items)) ? raw : { shopId: activeShopId || loadLocalShopId(), items: [] };
+        d.items.push({ payload: ch.args || ch.payload || null, key: ch.idempotency_key || null, rpc: ch.rpc, kind: ch.kind || null, localOrderId: ch.localOrderId || null, localMovementId: ch.localMovementId || null, createdAt: Date.now() });
+        localStorage.setItem(OUTBOX_KEY, JSON.stringify(d));
+      }catch(e){}
+    });
     persistLocal();
     retryPendingPhotos();
     return Promise.resolve();
@@ -314,6 +354,13 @@ function save(changes){
       } else if(ch.op === 'delete'){
         ops.push(idb.table(ch.table).delete(ch.rowId));
         ops.push(idb.table('tombstones').put({ table: ch.table, rowId: String(ch.rowId), shopId: activeShopId || null, branchId: activeBranchId || null, deletedAt: new Date().toISOString(), deletedBy: authUid() }));
+        /* 1.0.23 (LATENT-8): drop any earlier upsert entries for this
+           row (any status) — a failed upsert retried after the delete
+           would otherwise resurrect the row on the server. */
+        ops.push(idb.table('outbox').toArray().then(function(all){
+          const seqs = (all || []).filter(function(e){ return e.op === 'upsert' && e.table === ch.table && String(e.row_id) === String(ch.rowId); }).map(function(e){ return e.seq; });
+          return seqs.length ? idb.table('outbox').bulkDelete(seqs) : null;
+        }));
         ops.push(idb.table('outbox').add({ shop_id: activeShopId || null, branch_id: activeBranchId || null, op: 'delete', table: ch.table, row_id: ch.rowId, payload: null, conflict: null, rpc: null, idempotency_key: null, status: 'pending', attempts: 0, last_error: '', last_attempt_at: null, created_at: Date.now() }));
       } else if(ch.op === 'rpc'){
         ops.push(idb.table('outbox').add({ shop_id: activeShopId || null, branch_id: activeBranchId || null, op: 'rpc', table: null, row_id: null, payload: ch.args || ch.payload || null, rpc: ch.rpc, idempotency_key: ch.idempotency_key || null, kind: ch.kind || null, localOrderId: ch.localOrderId || null, localMovementId: ch.localMovementId || null, localProductId: ch.localProductId || null, localBranchId: ch.localBranchId || null, localPoId: ch.localPoId || null, status: 'pending', attempts: 0, last_error: '', last_attempt_at: null, created_at: Date.now() }));
@@ -342,7 +389,10 @@ function save(changes){
 let pendingReservations = {}; /* productId -> qty reserved */
 function rebuildReservations(){
   if(!USE_IDB) return Promise.resolve();
-  return idb.table('outbox').where('status').equals('pending').toArray().then(function(entries){
+  /* 1.0.23 (LATENT-7): blocked entries reserve stock too — a suspended
+     member's pending sales used to free their reservation, so the same
+     stock could be sold again and both sales would fail on reactivation. */
+  return idb.table('outbox').where('status').anyOf(['pending', 'blocked']).toArray().then(function(entries){
     const map = {};
     entries.forEach(function(e){
       if(e.op === 'rpc' && e.rpc === 'complete_sale' && e.payload && Array.isArray(e.payload.p_items)){
@@ -506,6 +556,11 @@ function sbUpsertProductsReturn(rows){
   if(!PHOTO_SUPPORTED) return send(stripPhoto(rows)).then(parse);
   return send(rows).then(function(r){
     if(r.ok) return parse(r);
+    /* 1.0.23 (LATENT-6): a 401/403 on the first attempt used to throw a
+       bare 'sb 401' without handleAuthError — the dead session stayed
+       in place with no login redirect. */
+    if(r.status === 401){ handleAuthError(401); throw new Error('sb 401'); }
+    if(r.status === 403){ handleAuthError(403); throw new Error('sb 403'); }
     return r.text().then(function(txt){
       if(r.status === 400 && txt && txt.indexOf('photo') >= 0){
         PHOTO_SUPPORTED = false;
@@ -539,7 +594,12 @@ function sbUpsertProducts(rows){
     return r.text().then(function(txt){
       if(r.status === 400 && txt && txt.indexOf('photo') >= 0){
         PHOTO_SUPPORTED = false;
-        return send(stripPhoto(rows)).then(function(r2){ if(!r2.ok) return r2.text().then(function(t2){ throw new Error('sb ' + r2.status + ' ' + (t2 || '').slice(0, 200)); }); });
+        return send(stripPhoto(rows)).then(function(r2){
+          /* 1.0.23 (LATENT-6): same handleAuthError gap on the retry. */
+          if(r2.status === 401){ handleAuthError(401); throw new Error('sb 401'); }
+          if(r2.status === 403){ handleAuthError(403); throw new Error('sb 403'); }
+          if(!r2.ok) return r2.text().then(function(t2){ throw new Error('sb ' + r2.status + ' ' + (t2 || '').slice(0, 200)); });
+        });
       }
       throw new Error('sb ' + r.status + ' ' + (txt || '').slice(0, 200));
     });

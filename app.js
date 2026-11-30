@@ -155,7 +155,7 @@ function atDay(offset, h, m){
 
 /* ================= seed demo data (mirrors hosted POS demo) ================= */
 
-const APP_VERSION = '1.0.22'; /* shown on the login screen and in Settings → About */
+const APP_VERSION = '1.0.23'; /* shown on the login screen and in Settings → About */
 
 function toast(msg){
   /* A 401 redirect sends the user to the login screen; the failing

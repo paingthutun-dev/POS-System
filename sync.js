@@ -55,7 +55,13 @@ const OUTBOX_KEY = 'posHtmlOutbox.v1';
 function loadOutbox(){
   try{
     const d = JSON.parse(localStorage.getItem(OUTBOX_KEY) || 'null');
-    if(d && d.shopId === activeShopId && Array.isArray(d.items)) return d.items;
+    /* 1.0.23 (LATENT-1): the migration runs before any shop is resolved
+       (activeShopId is always null then), so the old shopId check made
+       the adoption dead code — every held sale was deleted unadopted.
+       With no shop resolved yet, adopt all held entries (they belong to
+       this device's pre-migration shop); once a shop is set, the filter
+       still applies. */
+    if(d && Array.isArray(d.items) && (!activeShopId || d.shopId === activeShopId)) return d.items;
   }catch(e){}
   return [];
 }
@@ -67,8 +73,10 @@ function loadOutbox(){
 function saveLastSyncError(table, err){
   try{
     var msg = String((err && err.message) || err || '');
-    var m = msg.match(/sb (\d{3})/);
-    localStorage.setItem('posHtmlLastSyncError.v1', JSON.stringify({ table: table, status: (m ? m[1] : ''), detail: msg.replace(/^sb \d{3}\s*/, '').slice(0, 200), at: new Date().toISOString() }));
+    /* 1.0.23 (D7): RPC errors read 'rpc <fn> <status> …', not 'sb <status>'
+       — parse both, and strip either prefix from the detail line. */
+    var m = msg.match(/(?:rpc \S+ |sb )(\d{3})/);
+    localStorage.setItem('posHtmlLastSyncError.v1', JSON.stringify({ table: table, status: (m ? m[1] : ''), detail: msg.replace(/^(?:sb \d{3}|rpc \S+ \d{3})\s*/, '').slice(0, 200), at: new Date().toISOString() }));
   }catch(e){}
   updateSyncErrorDetail();
 }
@@ -78,7 +86,10 @@ function updateSyncErrorDetail(){
   var el = document.getElementById('syncErrorDetail');
   if(!el) return;
   var err = loadLastSyncError();
-  if(err && (syncState === 'failed' || syncState === 'blocked')){
+  /* 1.0.23 (S4): the detail line covers pull failures too
+     ('incomplete'), not only outbox failed/blocked — a pull that names
+     its table is diagnosable on the phone. */
+  if(err && (syncState === 'failed' || syncState === 'blocked' || syncState === 'incomplete')){
     el.hidden = false;
     el.textContent = err.table + (err.status ? ' · ' + err.status : '') + (err.detail ? ' · ' + err.detail : '');
   } else el.hidden = true;
@@ -117,6 +128,25 @@ function scheduleFlushRetry(){
   flushTimer = setTimeout(function(){ flushOutbox(); }, delay);
 }
 
+/* 1.0.23 (D5): flush–pull race. manualSync / switchBranch start a pull
+   right after their own flush call — if the 60 s timer / `online` /
+   debounced flush is already running, that call returns false at the
+   flushRunning guard and the pull still runs, merging while the other
+   flush pushes, deletes outbox entries and marks rows synced. Wait for
+   the in-flight flush to finish first (bounded: a stuck flush must
+   never wedge Sync now). */
+function waitForFlushIdle(){
+  return new Promise(function(resolve){
+    let waited = 0;
+    const tick = function(){
+      if(!flushRunning || waited >= 10000) return resolve();
+      waited += 100;
+      setTimeout(tick, 100);
+    };
+    tick();
+  });
+}
+
 /* ================= the flush worker ================= */
 /* Reads pending entries in seq order, in three phases (catalog upserts →
    RPC ops → deletes). One entry at a time. Permanent failure (4xx) →
@@ -139,7 +169,7 @@ function flushOutbox(opts){
   return idb.table('outbox').where('status').equals('pending').sortBy('seq')
     .then(function(entries){
       entries = entries || [];
-      if(!entries.length){ flushRunning = false; return updateSyncCounts().then(function(){ if(syncCounts.failed === 0 && syncCounts.blocked === 0) clearLastSyncError(); setSyncStatus(computeStatus()); return true; }); }
+      if(!entries.length){ flushRunning = false; return updateSyncCounts().then(function(){ if(syncCounts.failed === 0 && syncCounts.blocked === 0 && !syncIncomplete) clearLastSyncError(); setSyncStatus(computeStatus()); return true; }); }
       const reset = entries.find(function(e){ return e.op === 'reset'; });
       const start = reset
         ? flushResetEntry(reset).then(function(){
@@ -147,14 +177,23 @@ function flushOutbox(opts){
           }).then(function(){
             /* Pending sales survive a reset (their orders survived the
                restore by design) — flush them after the reset. */
-            return entries.filter(function(e){ return e.seq !== reset.seq && e.op === 'rpc' && e.rpc === 'complete_sale'; });
+            /* 1.0.23 (D8): every pending RPC flushes after the reset,
+               not just sales — movement/receive/transfer/reverse/
+               set_min_stock RPCs too (their rows survived the restore). */
+            return entries.filter(function(e){ return e.seq !== reset.seq && e.op === 'rpc'; });
           })
         : Promise.resolve(entries);
       return start.then(function(list){
         const upserts = list.filter(function(e){ return e.op === 'upsert'; });
         const rpcs = list.filter(function(e){ return e.op === 'rpc'; });
         const deletes = list.filter(function(e){ return e.op === 'delete'; });
-        const ordered = upserts.concat(rpcs).concat(deletes);
+        /* 1.0.23 (D11): an entry whose op the worker does not know used
+           to be silently skipped here — never flushed, never failed,
+           never counted, stuck pending forever. Run it through
+           flushEntry, which rejects unknown ops so the entry ends
+           failed (named, logged) instead. */
+        const other = list.filter(function(e){ return e.op !== 'upsert' && e.op !== 'rpc' && e.op !== 'delete'; });
+        const ordered = upserts.concat(rpcs).concat(deletes).concat(other);
         let stopped = false;
         let chain = Promise.resolve();
         ordered.forEach(function(entry){
@@ -167,7 +206,10 @@ function flushOutbox(opts){
           flushRunning = false;
           if(!stopped) flushBackoffStep = 0;
           return updateSyncCounts().then(function(){
-            if(syncCounts.failed === 0 && syncCounts.blocked === 0) clearLastSyncError();
+            /* 1.0.23 (S4): a pull failure recorded in the last-error slot
+               survives the flush — the old clear wiped it whenever the
+               outbox was clean, even while syncIncomplete was true. */
+            if(syncCounts.failed === 0 && syncCounts.blocked === 0 && !syncIncomplete) clearLastSyncError();
             if(stopped){ scheduleFlushRetry(); setSyncStatus(computeStatus()); return false; }
             /* A successful flush changes server state (sales, stock) —
                pull the delta so the mirror converges (unless the caller
@@ -182,8 +224,15 @@ function flushOutbox(opts){
       });
     })
     .catch(function(e){
+      /* 1.0.23 (D3): the old catch reset the guard and set the status
+         but recorded nothing and scheduled no retry — a reset-phase
+         failure (or a Dexie failure inside a flushEntry branch) vanished
+         until the 60 s timer or the next change happened to retry it. */
       flushRunning = false;
       console.warn('[sync] flush failed', e);
+      saveLastSyncError('flush', e);
+      logSyncEvent(null, 'failed', String((e && e.message) || e).slice(0, 200));
+      scheduleFlushRetry();
       setSyncStatus(computeStatus());
       return false;
     });
@@ -193,6 +242,10 @@ function classifyFlushError(err){
   if(!err) return 'permanent';
   if(isNetworkError(err)) return 'transient';
   const msg = String(err.message || err);
+  /* 1.0.23 (D6b): the session dying mid-flush ('no session' from sbRpc)
+     is an auth stop, not a permanent failure — a sale must never be
+     Failed because the token expired while its flush was running. */
+  if(msg.indexOf('no session') >= 0) return 'auth';
   const m = msg.match(/(?:rpc \S+ |sb )(\d{3})/);
   const status = m ? Number(m[1]) : 0;
   if(status === 401) return 'auth';
@@ -208,7 +261,9 @@ function flushEntry(entry){
   const run = entry.op === 'upsert' ? flushUpsert(entry)
     : entry.op === 'delete' ? flushDelete(entry)
     : entry.op === 'rpc' ? flushRpc(entry)
-    : Promise.resolve(null);
+    /* 1.0.23 (D11): an unknown op used to resolve as success and be
+       deleted — silently dropping work. Fail it (named, logged) instead. */
+    : Promise.reject(new Error('unknown outbox op ' + (entry.op || '')));
   return run.then(function(){
     return idb.table('outbox').delete(entry.seq).then(function(){
       updateReservationCache();
@@ -270,6 +325,10 @@ function flushEntry(entry){
 }
 
 function flushUpsert(entry){
+  /* 1.0.23 (D6a): sbUpsertReturn resolves [] when the session is gone —
+     without this guard the row would be marked synced and the entry
+     deleted without ever reaching the server. */
+  if(!authSession) return Promise.reject(new Error('no session'));
   /* Cashiers may INSERT expenses but not UPDATE them (RLS): an expense
      already pushed is never re-sent (the old watermark rule). */
   if(entry.table === 'expenses' && !can('expenses_manage')){
@@ -392,6 +451,10 @@ function unblockEntries(){
    refunds) are NEVER touched — a restore / demo reset keeps the
    server's sales history (Stage 4 decision). */
 function flushResetEntry(entry){
+  /* 1.0.23 (D6a): same hole as flushUpsert — sbUpsert resolves empty
+     with no session, and upsertLocalCatalogRows would mark every
+     restored row synced without sending it. */
+  if(!authSession) return Promise.reject(new Error('no session'));
   const reason = (entry.payload && entry.payload.reason) || 'restore';
   return sbRpc('sync_purge_tombstones', { p_shop_id: activeShopId })
     .then(function(){ return deleteStaleServerRows(); })
@@ -466,10 +529,16 @@ function upsertLocalCatalogRows(){
 
 /* A reset supersedes every earlier pending change for the shop — the
    dataset those entries describe no longer exists. They are removed
-   (with a log row each), except pending sales: money is never silently
-   dropped, and their orders survived the restore. */
+   (with a log row each), except pending RPC entries: money is never
+   silently dropped (their orders survived the restore), and neither
+   are pending stock movements (their rows survived too). */
 function dropSupersededEntries(resetEntry, entries){
-  const drop = entries.filter(function(e){ return e.seq !== resetEntry.seq && !(e.op === 'rpc' && e.rpc === 'complete_sale'); });
+  /* 1.0.23 (D8): the old filter kept only complete_sale RPCs — pending
+     movement/receive/transfer/reverse/set_min_stock RPCs were dropped,
+     stranding their local rows at syncStatus 'pending' forever (no
+     outbox entry left to flush them). The restore keeps the movements,
+     so their RPCs are still valid — keep every RPC entry. */
+  const drop = entries.filter(function(e){ return e.seq !== resetEntry.seq && e.op !== 'rpc'; });
   if(!drop.length) return Promise.resolve();
   return idb.table('outbox').bulkDelete(drop.map(function(e){ return e.seq; })).then(function(){
     drop.forEach(function(e){ logSyncEvent(e, 'superseded', 'superseded by shop reset'); });
@@ -478,7 +547,10 @@ function dropSupersededEntries(resetEntry, entries){
 }
 
 function syncTime(){
-  const d = new Date();
+  /* 1.0.23 (D13): "Synced HH:MM" used to be the render time, not the
+     last sync — the panel could read "Synced 14:40" next to
+     "Last sync: —". Show the real last-pull time when one exists. */
+  const d = lastSyncAt ? new Date(lastSyncAt) : new Date();
   return String(d.getHours()).padStart(2,'0') + ':' + String(d.getMinutes()).padStart(2,'0');
 }
 
@@ -837,10 +909,16 @@ function pullAll(opts){
   opts = opts || {};
   if(!USE_IDB || !authSession) return Promise.resolve(false);
   setSyncStatus('syncing');
+  let anyIncomplete = false; /* 1.0.23 (S1): trips in THIS pull — the end-of-pull reset must not erase them. */
   return ensureShop().then(function(shopId){
     if(!shopId) throw new Error('no shop resolved');
     return syncMetaGet('last_sync_at').then(function(last){
       const lastAt = last ? last.at : null;
+      /* 1.0.23 (D4/D13): restore the last good pull time at boot — the
+         in-memory value was null until a pull succeeded this session,
+         so "Last sync" read — after a reload. (A tripped pull stores
+         at: 0, which is falsy and correctly restores nothing.) */
+      if(lastAt) lastSyncAt = lastAt;
       const stale = !lastAt || (Date.now() - lastAt > STALE_DAYS * 24 * 3600 * 1000);
       const full = opts.full || stale;
       const memberOk = hasActiveMembership();
@@ -866,8 +944,16 @@ function pullAll(opts){
                        treated as a truncated pull. */
                     return (full ? checkTableCount(table, res.total) : Promise.resolve(true)).then(function(countOk){
                       if(res.incomplete || !countOk){
+                        /* 1.0.23 (S1/S4): record the trip in the pull-local
+                           flag (the end-of-pull reset used to erase it)
+                           and name the table + counts in the last-error
+                           slot, so the Settings detail line can say
+                           which table disagreed and by how much. */
                         syncIncomplete = true;
-                        logSyncEvent({ op: 'pull', table: table }, 'incomplete', 'count guard: received ' + res.rows.length + ' of ' + res.total);
+                        anyIncomplete = true;
+                        const detail = 'count guard: received ' + res.rows.length + ' of ' + res.total;
+                        logSyncEvent({ op: 'pull', table: table }, 'incomplete', detail);
+                        saveLastSyncError(table, new Error(detail));
                       }
                       /* Server-owned replace + stale drop-absent need a
                          live membership: an RLS-empty pull (suspended)
@@ -887,9 +973,23 @@ function pullAll(opts){
                   /* One table failing aborts the pull (the tables that
                      already merged stay merged); last_sync_at is not
                      advanced, so the next pull retries them. */
-                  if(e && (String(e.message || '').indexOf('401') >= 0 || String(e.message || '').indexOf('403') >= 0)) throw e;
+                  /* 1.0.23 (S2/S3): the same rejection runs EVERY later
+                     table's catch too (each link's catch re-throws), so
+                     without a tag the phone logged one bogus 'failed'
+                     row per remaining table. Tag on first handling and
+                     log once, with the table that actually failed.
+                     401/403 used to re-throw silently — no log, no flag,
+                     no detail line — so a pull killed by auth left the
+                     panel with nothing to say. Log it, flag it, then
+                     re-throw (the 401/403 still aborts the pull). */
+                  if(e && e._pullLogged) throw e;
+                  if(!(e instanceof Error)) e = new Error(String(e == null ? 'pull failed' : e));
+                  e._pullLogged = true;
                   syncIncomplete = true;
-                  logSyncEvent({ op: 'pull', table: table }, 'failed', String((e && e.message) || e).slice(0, 200));
+                  anyIncomplete = true;
+                  const msg = String(e.message || e).slice(0, 200);
+                  logSyncEvent({ op: 'pull', table: table }, 'failed', msg);
+                  saveLastSyncError(table, e);
                   throw e;
                 });
               });
@@ -904,15 +1004,41 @@ function pullAll(opts){
     });
   }).then(function(ok){
     if(ok){
-      syncIncomplete = false;
-      return syncMetaPut('last_sync_at', { at: Date.now() }).then(function(){
-        lastSyncAt = Date.now();
+      /* 1.0.23 (S1): the old unconditional reset erased a count-guard
+         trip made by this very pull — a truncated pull ended showing
+         'ok'. Only a pull with no trips clears the flag, and a clean
+         pull also clears the stale pull error from the last-error slot.
+         A tripped pull never advances the watermark (at: 0): the next
+         pull runs full again, so the missing rows are re-fetched
+         instead of being silently skipped for 90 days. */
+      if(!anyIncomplete){
+        syncIncomplete = false;
+        clearLastSyncError();
+        return syncMetaPut('last_sync_at', { at: Date.now() }).then(function(){
+          lastSyncAt = Date.now();
+          renderCurrent();
+          return true;
+        });
+      }
+      return syncMetaPut('last_sync_at', { at: 0 }).then(function(){
         renderCurrent();
         return true;
       });
     }
     return false;
   }).catch(function(e){
+    /* 1.0.23 (S3/D4): the outer catch is where early throws land
+       (ensureShop, tombstones) — outside the per-table catch, so they
+       used to leave no flag, no log and no detail line. Log once (the
+       tag skips a second log for a table throw that already logged),
+       flag incomplete, and name it. */
+    if(!(e && e._pullLogged)){
+      if(!(e instanceof Error)) e = new Error(String(e == null ? 'pull failed' : e));
+      e._pullLogged = true;
+      syncIncomplete = true;
+      logSyncEvent({ op: 'pull', table: null }, 'failed', String((e && e.message) || e).slice(0, 200));
+      saveLastSyncError('pull', e);
+    }
     console.warn('[sync] pull failed', e);
     return false;
   });
@@ -957,6 +1083,12 @@ function computeStatus(){
   if(syncCounts.failed > 0) return 'failed';
   if(syncIncomplete) return 'incomplete';
   if(!navigator.onLine) return 'offline';
+  /* 1.0.23 (D4): 'ok' used to be returned when no pull had EVER
+     succeeded in this session (lastSyncAt still null) — a pull that
+     died at ensureShop/tombstones set no flag, so the panel could read
+     "Synced" next to "Last sync —". No successful pull yet means the
+     mirror may be missing server data: incomplete, not ok. */
+  if(!lastSyncAt) return 'incomplete';
   if(syncCounts.pending > 0) return 'pending';
   return 'ok';
 }
@@ -1009,7 +1141,9 @@ function updateSyncPanel(){
   const fail = document.getElementById('syncFailedCount');
   if(fail) fail.textContent = String(syncCounts.failed);
   const viewBtn = document.getElementById('viewFailedBtn');
-  if(viewBtn) viewBtn.classList.toggle('hidden', syncCounts.failed === 0);
+  /* 1.0.23 (D12): blocked entries are reviewable too — the button used
+     to hide while entries sat blocked with no way to see them. */
+  if(viewBtn) viewBtn.classList.toggle('hidden', syncCounts.failed === 0 && syncCounts.blocked === 0);
 }
 function updateSyncBanner(){
   const banner = document.getElementById('syncBanner');
@@ -1019,6 +1153,13 @@ function updateSyncBanner(){
     banner.classList.remove('hidden');
     const txt = banner.querySelector('.sync-banner-text');
     if(txt) txt.textContent = t('sync.failedBanner', { n: syncCounts.failed });
+  } else if(syncCounts.blocked > 0){
+    /* 1.0.23 (D12): blocked entries get the banner too — they used to
+       be invisible on the Dashboard while the POS ⋯ menu line flagged
+       them. */
+    banner.classList.remove('hidden');
+    const txt = banner.querySelector('.sync-banner-text');
+    if(txt) txt.textContent = t('sync.blocked', { n: syncCounts.blocked });
   } else {
     banner.classList.add('hidden');
   }
@@ -1033,10 +1174,12 @@ function openFailedSyncLog(){
   if(!USE_IDB) return;
   Promise.all([
     idb.table('outbox').where('status').equals('failed').sortBy('seq'),
+    idb.table('outbox').where('status').equals('blocked').sortBy('seq'),
     idb.table('sync_log').orderBy('id').reverse().limit(50).toArray()
   ]).then(function(res){
     const failed = res[0] || [];
-    const logs = res[1] || [];
+    const blocked = res[1] || [];
+    const logs = res[2] || [];
     const conflicts = logs.filter(function(l){ return l.status === 'conflict'; });
     const rows = failed.map(function(e){
       const label = e.op === 'rpc' ? (e.rpc || 'rpc') : (e.table || e.op);
@@ -1049,10 +1192,18 @@ function openFailedSyncLog(){
       return '<div class="list-row"><div class="grow"><strong>' + esc(t('sync.conflictTitle')) + '</strong><small>' + esc((l.table || '') + ' · ' + (l.error || '')) + '</small></div>' +
         '<button class="btn" type="button" data-view-conflict="' + l.id + '">' + esc(t('sync.viewMyVersion')) + '</button></div>';
     }).join('');
+    /* 1.0.23 (D12): blocked entries are shown (read-only) — they resume
+       through Sync now after reactivation, not from this log, but the
+       user can at least see WHAT is blocked and why. */
+    const blockedRows = blocked.map(function(e){
+      const label = e.op === 'rpc' ? (e.rpc || 'rpc') : (e.table || e.op);
+      const detail = (e.last_error || '').replace(/^rpc \S+ \d{3}\s*/, '').slice(0, 160) || t('sync.blocked', { n: 1 });
+      return '<div class="list-row"><div class="grow"><strong>' + esc(label) + '</strong><small>' + esc(detail) + '</small></div></div>';
+    }).join('');
     openModal(
       '<header><h2>' + esc(t('sync.failedLogTitle')) + '</h2><button class="btn icon-btn" type="button" data-close>✕</button></header>' +
-      (failed.length || conflicts.length
-        ? (rows + conflictRows)
+      (failed.length || blocked.length || conflicts.length
+        ? (rows + blockedRows + conflictRows)
         : '<p class="muted">' + esc(t('sync.noFailed')) + '</p>')
     );
     document.querySelectorAll('[data-retry-entry]').forEach(function(b){
@@ -1156,7 +1307,12 @@ function viewConflict(logId){
   idb.table('sync_log').get(logId).then(function(l){
     if(!l) return;
     return idb.table('conflicts').where('table').equals(l.table || '').toArray().then(function(rows){
-      const c = (rows || [])[rows.length - 1];
+      /* 1.0.23 (D10): the old query matched the table only and showed
+         the LAST conflict in it — with two conflicts in one table it
+         showed the other row's version. Match the tapped log row's
+         row_id (falling back to the last row when it has none). */
+      const mine = (rows || []).filter(function(c){ return String(c.row_id) === String(l.row_id); });
+      const c = mine.length ? mine[mine.length - 1] : (rows || [])[rows.length - 1];
       openModal(
         '<header><h2>' + esc(t('sync.conflictTitle')) + '</h2><button class="btn icon-btn" type="button" data-close>✕</button></header>' +
         '<p class="muted">' + esc(t('sync.conflictDetail')) + '</p>' +
@@ -1233,7 +1389,10 @@ function initialSync(){
     discardForeignLocalDone = foreign;
     return pullAll();
   }).then(function(pulled){
-    if(!pulled) setSyncStatus('offline');
+    /* 1.0.23 (D9): computeStatus() already says 'offline' when the
+       device is offline and 'incomplete' when the pull threw — forcing
+       'offline' here hid a failed/blocked count behind the wrong word. */
+    if(!pulled) setSyncStatus(computeStatus());
     /* The pull succeeded: this device's local data now belongs to this
        shop and this user — record it, or the next open would rekey the
        rows again as "not this shop's" (maybeRekeyForEmptyCloud). */
@@ -1242,7 +1401,11 @@ function initialSync(){
        when the pull SUCCEEDED: a failed pull (offline) proves nothing
        about the membership, and blocking then would strand every
        pending sale until a later Sync now unblocked it. */
-    const blockP = (pulled && !hasActiveMembership()) ? markEntriesBlocked() : unblockEntries();
+    /* 1.0.23 (D2): the old else-branch unblocked on a FAILED pull too —
+       a failed pull proves nothing about the membership, so known-
+       blocked entries were silently released with no new evidence.
+       Leave the blocked state alone when the pull failed. */
+    const blockP = pulled ? (hasActiveMembership() ? unblockEntries() : markEntriesBlocked()) : Promise.resolve();
     return blockP.then(function(){
       return maybeRekeyForEmptyCloud();
     }).then(function(){
@@ -1257,7 +1420,8 @@ function initialSync(){
       return updateSyncCounts();
     });
   }).catch(function(){
-    setSyncStatus('offline');
+    /* 1.0.23 (D9): see above — computeStatus(), not a forced 'offline'. */
+    setSyncStatus(computeStatus());
     retryPendingPhotos();
   });
 }
@@ -1283,18 +1447,26 @@ function manualSync(){
     /* A reactivated member's blocked entries resume here too — not only
        on the next open (initialSync): the membership is live now, so
        unblock first, then flush. */
-    const unblockP = hasActiveMembership() ? unblockEntries() : Promise.resolve();
-    unblockP.then(function(){
-      return flushOutbox({ pullAfter: false });
+    /* 1.0.23 (D5): wait for any in-flight flush (timer / online /
+       debounced) before starting our own flush + pull — otherwise the
+       pull merges while the other flush is still pushing. */
+    waitForFlushIdle().then(function(){
+      const unblockP = hasActiveMembership() ? unblockEntries() : Promise.resolve();
+      return unblockP.then(function(){
+        return flushOutbox({ pullAfter: false });
+      });
     }).then(function(){
       return pullAll();
-    }).then(function(ok){
-      setSyncStatus(ok ? computeStatus() : 'offline');
+    }).then(function(){
+      /* 1.0.23 (D9): computeStatus() says 'offline' when offline and
+         'incomplete' when the pull threw — forcing 'offline'/'failed'
+         here hid blocked/failed counts behind the wrong word. */
+      setSyncStatus(computeStatus());
       applyLang();
       retryPendingPhotos();
       updateSyncCounts();
       done();
-    }).catch(function(){ setSyncStatus('failed'); done(); });
+    }).catch(function(){ setSyncStatus(computeStatus()); done(); });
   };
   if(!authValid(authSession)){
     authRefresh().then(function(s){

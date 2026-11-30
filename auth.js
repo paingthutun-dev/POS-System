@@ -24,6 +24,29 @@ const LOCAL_SHOP_KEY = 'posHtmlShop.v1';
 function loadLocalShopId(){ try{ return localStorage.getItem(LOCAL_SHOP_KEY) || null; }catch(e){ return null; } }
 function saveLocalShopId(id){ try{ if(id) localStorage.setItem(LOCAL_SHOP_KEY, id); }catch(e){} }
 
+/* 1.0.23 (LATENT-11): the saved branch used to be one bare id for the
+   whole device — after a Mercury → UAT switch it asked UAT for
+   Mercury's branch id, got nothing, and activeBranchId ended up null
+   instead of MAIN. Saved branches are now per shop (a JSON map; a bare
+   legacy UUID still reads as-is for the current shop). */
+const BRANCH_KEY = 'posHtmlBranch.v1';
+function loadSavedBranch(shopId){
+  try{
+    const raw = localStorage.getItem(BRANCH_KEY);
+    if(!raw) return null;
+    try{ const map = JSON.parse(raw); if(map && typeof map === 'object') return map[shopId] || null; }catch(e){}
+    return isUuid(raw) ? raw : null;
+  }catch(e){ return null; }
+}
+function saveSavedBranch(shopId, branchId){
+  try{
+    let map = {};
+    try{ const raw = localStorage.getItem(BRANCH_KEY); const parsed = raw ? JSON.parse(raw) : null; if(parsed && typeof parsed === 'object') map = parsed; }catch(e){}
+    if(branchId) map[shopId] = branchId; else delete map[shopId];
+    localStorage.setItem(BRANCH_KEY, JSON.stringify(map));
+  }catch(e){}
+}
+
 /* The shop directory (members + branches) for the Staff UI. Loaded after
    login when the role may manage staff; empty when it may not (or when
    offline) — the Staff section hides the buttons that need it. */
@@ -87,6 +110,19 @@ function rekeyLocalDb(){
     m.id = fresh('m', m.id);
     if(m.productId && map[m.productId]) m.productId = map[m.productId];
   });
+  /* 1.0.23 (LATENT-14): the old rekey covered only 6 of 11 collections —
+     refunds, purchase orders, PO items and suppliers kept their
+     pre-rekey ids, so their references pointed at ids that no longer
+     exist after the rekey. (Movement relatedMovementId needs a second
+     pass — the related movement may not be rekeyed yet when its
+     referrer is processed.) */
+  DB.orders.forEach(function(o){ if(o.staffId && map[o.staffId]) o.staffId = map[o.staffId]; });
+  DB.movements.forEach(function(m){ if(m.relatedMovementId && map[m.relatedMovementId]) m.relatedMovementId = map[m.relatedMovementId]; });
+  DB.refunds.forEach(function(r){ r.id = fresh('r', r.id); if(r.orderId && map[r.orderId]) r.orderId = map[r.orderId]; });
+  DB.refundItems.forEach(function(it){ it.id = fresh('ri', it.id); if(it.refundId && map[it.refundId]) it.refundId = map[it.refundId]; if(it.productId && map[it.productId]) it.productId = map[it.productId]; });
+  DB.suppliers.forEach(function(s){ s.id = fresh('sup', s.id); });
+  DB.purchaseOrders.forEach(function(po){ po.id = fresh('po', po.id); if(po.supplierId && map[po.supplierId]) po.supplierId = map[po.supplierId]; });
+  DB.purchaseOrderItems.forEach(function(it){ it.id = fresh('poi', it.id); if(it.purchaseOrderId && map[it.purchaseOrderId]) it.purchaseOrderId = map[it.purchaseOrderId]; if(it.productId && map[it.productId]) it.productId = map[it.productId]; });
   /* Stage 5b: the caller remaps the pending outbox entries with this map
      (remapOutboxIds) so a queued sale still references the right rows. */
   return map;
@@ -448,6 +484,16 @@ function enterApp(){
   document.getElementById('loginScreen').classList.add('hidden');
   updateAuthUI();
   applyLang();
+  /* 1.0.23 (LATENT-12): the app used to render before membership
+     resolution and before the foreign-shop discard — on a shared
+     device, signing in as a different user (or a different saved shop)
+     briefly showed the previous shop's data. Seed the in-memory DB
+     when the saved owner/shop does not match this sign-in; initialSync's
+     discard still does the full store wipe. */
+  const lastOwner = loadOwner();
+  const cachedShop = (loadMembership() || {}).shopId;
+  const lastShop = loadLocalShopId();
+  if((lastOwner && authUid() && lastOwner !== authUid()) || (cachedShop && lastShop && cachedShop !== lastShop)) DB = seedData();
   showView(landingView());
   /* Resolve this user's memberships first (a staff account links itself
      via claim_staff_link, best effort), then pull — so the first pull is
@@ -499,8 +545,11 @@ function doResolveMembership(){
   const membersP = claimP.then(function(){
     return fetch(SB_URL + '/rest/v1/shop_members?select=shop_id,role,branch_id&user_id=eq.' + encodeURIComponent(u) + '&active=eq.true&order=joined_at', { headers: sbHeaders(false) })
       .then(function(r){
-        if(r.status === 401){ handleAuthError(401); throw new Error('shop_members 401'); }
-        if(!r.ok) throw new Error('shop_members ' + r.status);
+        /* 1.0.23 (LATENT-10): HTTP errors are tagged so the catch below
+           can tell a server answer (403 = suspended/removed) from a
+           network failure — only the latter restores the cached shop. */
+        if(r.status === 401){ handleAuthError(401); const e = new Error('shop_members 401'); e.httpStatus = 401; throw e; }
+        if(!r.ok){ const e = new Error('shop_members ' + r.status); e.httpStatus = r.status; throw e; }
         return r.json();
       });
   });
@@ -519,7 +568,7 @@ function doResolveMembership(){
     }
     const ids = rows.map(function(x){ return x.shop_id; });
     return fetch(SB_URL + '/rest/v1/shops?select=id,name&id=in.(' + ids.join(',') + ')', { headers: sbHeaders(false) })
-      .then(function(r){ if(!r.ok) throw new Error('shops ' + r.status); return r.json(); })
+      .then(function(r){ if(!r.ok){ const e = new Error('shops ' + r.status); e.httpStatus = r.status; throw e; } return r.json(); })
       .then(function(shops){
         const byId = {};
         (shops || []).forEach(function(s){ byId[s.id] = s.name; });
@@ -535,7 +584,15 @@ function doResolveMembership(){
         }
         return resolveStaffAndBranch(pick, memberships).then(function(){ return { status:'ok', memberships: memberships, needsPick: false }; });
       });
-  }).catch(function(){
+  }).catch(function(err){
+    /* 1.0.23 (LATENT-10): a 403 (suspension / removal) used to be
+       treated exactly like offline — the stale cached shop and role
+       were restored and the member kept working locally. Only a real
+       network failure (no HTTP answer) restores the cache; when the
+       server answered with an error, the cache is NOT trusted. */
+    if(err && err.httpStatus){
+      return { status:'failed', memberships: [] };
+    }
     /* Offline (or server error): the cached membership is the best
        available truth — restore the active shop from it so the app
        keeps working locally (and pending outbox entries are NOT
@@ -566,13 +623,22 @@ function resolveStaffAndBranch(pick, memberships){
     let q;
     if(pick.branchId) q = 'id=eq.' + encodeURIComponent(pick.branchId);
     else {
-      let saved = null;
-      try{ saved = localStorage.getItem('posHtmlBranch.v1'); }catch(e){}
+      const saved = loadSavedBranch(pick.shopId);
       q = (saved && isUuid(saved)) ? 'id=eq.' + encodeURIComponent(saved) : 'code=eq.MAIN';
     }
     return fetch(SB_URL + '/rest/v1/branches?select=id,name&shop_id=eq.' + encodeURIComponent(pick.shopId) + '&' + q + '&limit=1', { headers: sbHeaders(false) })
       .then(function(r){ if(!r.ok) throw new Error('branches ' + r.status); return r.json(); })
-      .then(function(rows){ return (rows && rows[0]) || null; })
+      .then(function(rows){
+        if(rows && rows.length) return rows[0];
+        /* 1.0.23 (LATENT-11): a saved branch id that is not in this shop
+           (a stale cross-shop value) used to leave activeBranchId null.
+           Fall back to the shop's MAIN branch instead of nothing. */
+        if(q.indexOf('code=eq.MAIN') === 0) return null;
+        return fetch(SB_URL + '/rest/v1/branches?select=id,name&shop_id=eq.' + encodeURIComponent(pick.shopId) + '&code=eq.MAIN&limit=1', { headers: sbHeaders(false) })
+          .then(function(r){ if(!r.ok) throw new Error('branches ' + r.status); return r.json(); })
+          .then(function(rows2){ return (rows2 && rows2[0]) || null; })
+          .catch(function(){ return null; });
+      })
       .catch(function(){ return null; });
   })();
   return Promise.all([staffP, branchP]).then(function(res){
@@ -700,7 +766,7 @@ function switchBranch(branchId){
   const b = shopBranchesCache.find(function(x){ return x.id === branchId; });
   if(!b) return;
   activeBranchId = b.id;
-  try{ localStorage.setItem('posHtmlBranch.v1', b.id); }catch(e){}
+  saveSavedBranch(activeShopId, b.id);
   const m = loadMembership();
   if(m){ m.branchId = b.id; m.branchName = b.name; saveMembership(m); }
   closeModal();
@@ -709,10 +775,16 @@ function switchBranch(branchId){
   /* Push pending local edits first (1.0.20): the pull below merges the
      server rows, so an edit made a moment ago must reach the server
      before the branch's view is re-read. */
-  flushOutbox({ pullAfter: false }).catch(function(){}).then(function(){
+  /* 1.0.23 (D5): wait for any in-flight flush before pushing + pulling —
+     same race as manualSync (sync.js). */
+  waitForFlushIdle().then(function(){
+    return flushOutbox({ pullAfter: false });
+  }).catch(function(){}).then(function(){
     return pullAll();
-  }).then(function(ok){
-    if(!ok) setSyncStatus('offline');
+  }).then(function(){
+    /* 1.0.23 (D9): computeStatus() instead of a forced 'offline' — see
+       manualSync (sync.js). */
+    setSyncStatus(computeStatus());
     applyLang();
   });
 }
@@ -752,6 +824,10 @@ function signOut(){
      queued work belongs to this shop and must flush after the next
      sign-in. */
   stopFlushTimer();
+  /* 1.0.23 (LATENT-13): the cart used to survive sign-out — items from
+     the previous shop could be rung as a sale against the next shop
+     signed in on this device (switchShop already cleared it). */
+  cart = [];
   clearAuth();
   clearMembership();
   activeShopId = null; activeBranchId = null; membershipResolvePromise = null;
