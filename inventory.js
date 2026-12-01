@@ -175,10 +175,13 @@ function renderProducts(){
       if(!p) return;
       if(!confirm(t('common.confirmDelete'))) return;
       if(p.photo) sbStorageDelete(photoPathFromUrl(p.photo));
+      /* Stage 5d: capture the row BEFORE it is filtered out. */
+      const deletedSnap = productSnapshot(p);
       DB.products = DB.products.filter(function(x){ return x.id !== p.id; });
       /* Stage 5b: a delete is an outbox entry (tombstone + sync_delete
          on flush) — the row is gone locally at once. */
       save([{ op: 'delete', table: 'products', rowId: p.id }]);
+      logAudit('product.deleted', 'products', p.id, deletedSnap, null, null);
       renderProducts(); toast(t('products.deleted'));
     });
   });
@@ -273,6 +276,10 @@ function openProductForm(id){
     }
     const oldMin = p ? effMinStock(p) : null;
     const isNew = !p;
+    /* Stage 5d: snapshot BEFORE the mutation — the audit rows compare
+       the row as loaded against the row as saved. photoPending never
+       enters a snapshot (productSnapshot drops it). */
+    const oldRow = p ? productSnapshot(p) : null;
     if(p) Object.assign(p, data);
     else DB.products.push(Object.assign({ id: uid('p'), barcode: '', unit: 'pc', description: '', supplier: '', active: true }, data));
     const savedProduct = p || DB.products[DB.products.length - 1];
@@ -289,6 +296,21 @@ function openProductForm(id){
       changes.push({ op: 'upsert', table: 'stock_balances', row: null, payload: { shop_id: activeShopId, branch_id: activeBranchId, product_id: savedProduct.id, stock: 0, min_stock: 0 }, conflict: 'branch_id,product_id', rowId: savedProduct.id });
     }
     save(changes);
+    /* Stage 5d: product.created / product.updated, plus product.price_changed
+       ONLY when one of the three price fields actually changed — a
+       name-only edit emits no price row. The two rows share the same
+       occurred_at (logAudit stamps one per call, seconds apart at most),
+       so they read as one edit with a price change. */
+    if(isNew){
+      logAudit('product.created', 'products', savedProduct.id, null, productSnapshot(savedProduct), null);
+    } else {
+      logAudit('product.updated', 'products', savedProduct.id, oldRow, productSnapshot(savedProduct), null);
+      var oldP = {costPrice: oldRow.costPrice, sellingPrice: oldRow.sellingPrice, discountPrice: oldRow.discountPrice};
+      var newP = {costPrice: savedProduct.costPrice, sellingPrice: savedProduct.sellingPrice, discountPrice: savedProduct.discountPrice};
+      if(oldP.costPrice !== newP.costPrice || oldP.sellingPrice !== newP.sellingPrice || oldP.discountPrice !== newP.discountPrice){
+        logAudit('product.price_changed', 'products', savedProduct.id, oldP, newP, {product_name: savedProduct.name});
+      }
+    }
     closeModal(); renderProducts(); toast(t('products.saved'));
   });
   document.getElementById('pfScanBtn').addEventListener('click', function(){ openScanner('product'); });
@@ -320,8 +342,11 @@ function openProductForm(id){
     if(deny('products_manage')) return;
     if(!confirm(t('common.confirmDelete'))) return;
     if(p.photo) sbStorageDelete(photoPathFromUrl(p.photo));
+    /* Stage 5d: capture the row BEFORE it is filtered out. */
+    const deletedSnap = productSnapshot(p);
     DB.products = DB.products.filter(function(x){ return x.id !== p.id; });
     save([{ op: 'delete', table: 'products', rowId: p.id }]);
+    logAudit('product.deleted', 'products', p.id, deletedSnap, null, null);
     closeModal(); renderProducts(); toast(t('products.deleted'));
   });
 }
@@ -449,6 +474,8 @@ function doImportProducts(plan){
     changes.push({ op: 'upsert', table: 'products', row: u.existing, payload: toProductRow(u.existing) });
   });
   save(changes);
+  /* Stage 5d: one summary row, not one row per product. */
+  logAudit('product.imported', 'products', activeShopId, null, {imported: plan.adds.length, updated: plan.updates.length, skipped: plan.skipped.length}, null);
   renderProducts();
   toast(t('products.imported', {added: plan.adds.length, updated: plan.updates.length, skipped: plan.skipped.length}));
 }

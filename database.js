@@ -465,6 +465,71 @@ function sbRpc(fn, params){
   });
 }
 
+/* ================= Stage 5d — audit log ================= */
+/* Best-effort audit write via the log_audit() RPC (SECURITY DEFINER;
+   identity is derived server-side — the app never sends a user id, and a
+   forged shop id is rejected, not rewritten). NEVER blocks the business
+   action and NEVER throws: call it after the action succeeds, never
+   await it in a way that blocks the UI, and never include passwords,
+   tokens, codes, or photo data URIs in any argument (design §9).
+   - No session / no active shop yet (e.g. login before the membership
+     resolves): nothing to write with — skip silently.
+   - Network failure (the fetch rejects): enqueue {op:'rpc',
+     fn:'log_audit'} in the outbox via save() — flushRpc replays it with
+     the same args, so occurred_at (the ORIGINAL action time) is
+     preserved. A 401 is treated the same way: the entry stays pending
+     and flushes after the next sign-in.
+   - Hard failure (the server answered 400/403/404/409/422 — forbidden,
+     suspended, unknown action, or log_audit not deployed yet): do NOT
+     enqueue (it would fail forever); write to the failed-sync log and
+     move on. No toast — a failed audit write is an admin problem, not a
+     cashier problem (design §6.2).
+   The one accepted loss: auth.logout — the row is written before the
+   session is cleared, and if that call fails there is no session left
+   to retry with. */
+function logAudit(action, entity, entityId, previous, next, details, occurredAt){
+  try{
+    if(!authSession || !activeShopId) return Promise.resolve();
+    var body = { p_shop_id: activeShopId, p_branch_id: activeBranchId || null, p_action: action,
+                 p_entity: entity || null, p_entity_id: (entityId == null ? null : String(entityId)),
+                 p_previous: previous || null, p_new: next || null,
+                 p_details: details || null,
+                 p_occurred_at: occurredAt ? new Date(occurredAt).toISOString() : new Date().toISOString() };
+    return fetch(SB_URL + '/rest/v1/rpc/log_audit', {
+      method: 'POST', headers: sbHeaders(true),
+      body: JSON.stringify(body)
+    }).then(function(r){
+      if(r.ok) return;
+      /* The server answered with a failure: read the status, then treat
+         it as hard — except 401 (dead session: queue it, it flushes
+         after the next sign-in) and 429/5xx (transient: queue it). */
+      return r.text().then(function(){
+        if(r.status === 401 || r.status === 429 || r.status >= 500){
+          return save([{ op: 'rpc', rpc: 'log_audit', args: body, kind: 'audit' }]).catch(function(){});
+        }
+        if(typeof logSyncEvent === 'function') logSyncEvent({ op: 'rpc', rpc: 'log_audit' }, 'failed', 'audit ' + r.status + ' ' + action);
+      });
+    }).catch(function(){
+      /* Network failure (or a save() failure above is already swallowed):
+         queue for retry — occurred_at is already in the body. A fetch
+         rejection means the request never reached the server. */
+      try{ return save([{ op: 'rpc', rpc: 'log_audit', args: body, kind: 'audit' }]).catch(function(){}); }catch(e){ return Promise.resolve(); }
+    });
+  }catch(e){ return Promise.resolve(); }
+}
+
+/* Shallow copy of a product row for an audit snapshot — photoPending
+   (a local data URI, 30–70 KB of base64) is NEVER audited (design §9);
+   photo stays as the public URL string or null. */
+function productSnapshot(p){
+  if(!p) return null;
+  var c = Object.assign({}, p);
+  delete c.photoPending;
+  delete c._dirty;
+  delete c._base_updated_at;
+  return c;
+}
+
 /* ================= Stage 5c — report RPCs ================= */
 /* Call a report function (report_dashboard, report_sales_daily, …) through
    sbRpc and normalise the failure: the caller gets an Error with .code

@@ -589,8 +589,12 @@ function renderExpenses(){
     b.addEventListener('click', function(){
       if(deny('expenses_manage')) return;
       if(!confirm(t('common.confirmDelete'))) return;
+      /* Stage 5d: capture the row BEFORE it is filtered out. */
+      const deletedExp = DB.expenses.find(function(x){ return x.id === b.dataset.delExpense; });
+      const deletedSnap = deletedExp ? Object.assign({}, deletedExp) : null;
       DB.expenses = DB.expenses.filter(function(x){ return x.id !== b.dataset.delExpense; });
       save([{ op: 'delete', table: 'expenses', rowId: b.dataset.delExpense }]);
+      logAudit('expense.deleted', 'expenses', b.dataset.delExpense, deletedSnap, null, null);
       renderExpenses(); toast(t('expenses.deleted'));
     });
   });
@@ -626,15 +630,18 @@ function openExpenseForm(){
     };
     DB.expenses.push(newExp);
     save([{ op: 'upsert', table: 'expenses', row: newExp, payload: toExpenseRow(newExp) }]);
+    /* Stage 5d: expense.created with the full new row. */
+    logAudit('expense.created', 'expenses', newExp.id, null, Object.assign({}, newExp), null);
     closeModal(); renderExpenses(); toast(t('expenses.recorded'));
   });
 }
 
 /* ================= Stage 5c — Reports view ================= */
 /* Six tabs (REP-20): Dashboard / Sales / Products / Stock / Customers /
-   Audit Log. The Audit Log tab is a STAGE 5d PLACEHOLDER — it renders an
-   empty state, never a table and never a crash. The Customers tab is an
-   empty state too: the customer report is explicitly NOT in this step
+   Audit Log. The Audit Log tab is a STAGE 5d REAL VIEWER (renderAuditTab
+   below) — direct PostgREST SELECT on audit_logs, keyset-paginated,
+   online-only; hidden from cashiers (AUD-11). The Customers tab is an
+   empty state: the customer report is explicitly NOT in this step
    (app-changes §9). The 12 reports live under the first four tabs.
    Role gating (design §7 role table + STEP 3 matrix, confirmed by the
    coordinator 2026-11-30 finding C): Owner / Admin / Manager see the FULL
@@ -811,11 +818,21 @@ function reportKey(def){
 }
 
 function renderReports(){
+  /* Stage 5d: cashiers never see the Audit Log tab (AUD-11) — and the
+     API denies their SELECT anyway; the hiding is not the security. A
+     stale audit tab (e.g. after a role change) falls back to Dashboard. */
+  if(reportTab === 'audit' && isCashierRole()){
+    reportTab = 'dashboard';
+    const first = REPORTS.find(function(r){ return r.tab === 'dashboard' && reportVisible(r); });
+    reportId = first ? first.id : null;
+    if(reportId){ const rg = reportDefaultRange(first); reportFilters.from = rg.from; reportFilters.to = rg.to; }
+    reportNeedsRun = !!reportId;
+  }
   const titleEl = document.getElementById('reportsTitle');
   if(titleEl) titleEl.textContent = isCashierRole() ? t('reports.mySales') : t('reports.title');
   /* Tabs */
   const tabsEl = document.getElementById('reportTabs');
-  if(tabsEl) tabsEl.innerHTML = REPORT_TABS.map(function(tb){
+  if(tabsEl) tabsEl.innerHTML = REPORT_TABS.filter(function(tb){ return !(tb.id === 'audit' && isCashierRole()); }).map(function(tb){
     return '<button type="button" data-reporttab="' + tb.id + '" class="btn' + (reportTab === tb.id ? ' active' : '') + '" role="tab">' + esc(t(tb.labelKey)) + '</button>';
   }).join('');
   tabsEl.querySelectorAll('[data-reporttab]').forEach(function(b){
@@ -830,25 +847,24 @@ function renderReports(){
   });
   /* Placeholder tabs: empty state, no picker, no filter bar, no exports. */
   const filterPanel = document.getElementById('reportFilterPanel');
-  const pickerWrap = document.getElementById('reportPickerWrap');
   const content = document.getElementById('reportContent');
   const def = currentReportDef();
   if(reportTab === 'audit'){
     if(filterPanel) filterPanel.classList.add('hidden');
-    if(pickerWrap) pickerWrap.classList.add('hidden');
+    setReportPickerChrome(false);
     setReportExportVisible(false);
-    if(content) content.innerHTML = '<div class="empty"><h3>' + esc(t('reports.auditLog')) + '</h3><p>' + esc(t('reports.auditLogEmpty')) + '</p></div>';
+    renderAuditTab();
     return;
   }
   if(reportTab === 'customers'){
     if(filterPanel) filterPanel.classList.add('hidden');
-    if(pickerWrap) pickerWrap.classList.add('hidden');
+    setReportPickerChrome(false);
     setReportExportVisible(false);
     if(content) content.innerHTML = '<div class="empty"><h3>' + esc(t('reports.customersTab')) + '</h3><p>' + esc(t('reports.customersEmpty')) + '</p></div>';
     return;
   }
   if(filterPanel) filterPanel.classList.remove('hidden');
-  if(pickerWrap) pickerWrap.classList.remove('hidden');
+  setReportPickerChrome(true);
   /* Picker: the visible reports of this tab. */
   const list = REPORTS.filter(function(r){ return r.tab === reportTab && reportVisible(r); });
   const picker = document.getElementById('reportPicker');
@@ -943,6 +959,23 @@ function setReportExportVisible(show){
     const el = document.getElementById(id);
     if(el) el.classList.toggle('hidden', !show);
   });
+}
+
+/* Stage 5d fix: #reportContent lives INSIDE #reportPickerWrap, so hiding
+   the wrap (as the 5c placeholder branches did) hides the content too —
+   the Audit viewer and the Customers empty state rendered invisibly.
+   The wrap itself therefore ALWAYS stays visible; only the picker chrome
+   (the "Choose a report" head + the report buttons) is hidden on the
+   tabs that have no picker. */
+function setReportPickerChrome(show){
+  const wrap = document.getElementById('reportPickerWrap');
+  if(wrap){
+    wrap.classList.remove('hidden');
+    const head = wrap.querySelector('.panel-head');
+    if(head) head.classList.toggle('hidden', !show);
+  }
+  const pk = document.getElementById('reportPicker');
+  if(pk) pk.classList.toggle('hidden', !show);
 }
 
 function buildReportArgs(def){
@@ -1313,8 +1346,355 @@ function openMonthlySalesReport(){
    the fresh server numbers, not the pre-sync mirror. Called from the
    flush worker in sync.js. */
 function onSyncCompleted(){
+  if(curView === 'reports' && reportTab === 'audit'){ loadAuditPage(true); return; }
   if(curView === 'reports' && reportId){ reportNeedsRun = true; runReport(); }
   else if(curView === 'dashboard'){ renderDashboard(); }
+}
+
+/* ================= Stage 5d — Audit Log viewer ================= */
+/* The Reports view's Audit Log tab (design §8). Role gating (AUD-11):
+   the tab is hidden from cashiers in renderReports() AND the database
+   denies their SELECT — the hiding is not the security.
+   Data: direct PostgREST SELECT on audit_logs, shop-scoped,
+   occurred_at desc, keyset-paginated 100 rows at a time (the table
+   grows without bound). OFFLINE: the viewer is ONLINE-ONLY — audit_logs
+   is NOT in the sync pull (SB_TABLES has no audit_logs; the Dexie
+   audit_logs store exists but is never populated), so there is no local
+   mirror to read. When offline the viewer says so plainly instead of
+   showing stale rows as current.
+   Graceful degradation: if file 01 has not run yet (no previous_data /
+   new_data / occurred_at columns), the full select fails with 400 and
+   the viewer retries with the STEP 2 columns only, showing created_at
+   as the time and no diff. */
+
+const AUDIT_ACTIONS = [
+  'sale.completed',
+  'stock.in', 'stock.out', 'stock.adjust', 'stock.transfer',
+  'stock.reverse', 'stock.min_stock',
+  'refund.requested', 'refund.completed', 'refund.rejected',
+  'refund.window_override',
+  'order.voided',
+  'shop.member.role', 'shop.member.suspend', 'shop.member.reactivate',
+  'shop.member.link', 'shop.wipe',
+  'auth.login', 'auth.logout', 'auth.registered',
+  'auth.password_changed', 'auth.password_reset_requested',
+  'product.created', 'product.updated', 'product.deleted',
+  'product.price_changed', 'product.imported',
+  'expense.created', 'expense.deleted',
+  'staff.created', 'staff.deleted',
+  'customer.deleted',
+  'settings.changed',
+  'backup.created', 'backup.restored',
+  'sync.outbox_discarded',
+  'audit.archived'
+];
+const AUDIT_PAGE = 100;
+let auditState = null; /* {from,to,actor,action,q,rows,cursor,hasMore,loading,error,offline,fallback} */
+
+function auditDefaultFilters(){
+  return {from: tzMonthStart(), to: tzToday(), actor: '', action: '', q: ''};
+}
+
+function auditActorNames(){
+  const names = {};
+  (DB.staff || []).forEach(function(m){ if(m.name) names[m.name] = true; });
+  if(authSession && authSession.displayName) names[authSession.displayName] = true;
+  if(auditState && auditState.rows) auditState.rows.forEach(function(r){ if(r.actor_name) names[r.actor_name] = true; });
+  return Object.keys(names).sort();
+}
+
+function renderAuditTab(){
+  if(!auditState) auditState = Object.assign(auditDefaultFilters(), {rows: [], cursor: null, hasMore: false, loading: false, error: null, offline: false, fallback: false});
+  const content = document.getElementById('reportContent');
+  if(!content) return;
+  const st = auditState;
+  const isOwner = activeRole() === 'owner';
+  content.innerHTML =
+    '<div class="panel" style="margin-bottom:12px"><div class="row wrap" style="gap:10px;align-items:flex-end">' +
+    '<div class="field" style="margin:0"><span>' + esc(t('reports.from')) + '</span><input type="date" id="auditFrom" value="' + esc(st.from) + '"></div>' +
+    '<div class="field" style="margin:0"><span>' + esc(t('reports.to')) + '</span><input type="date" id="auditTo" value="' + esc(st.to) + '"></div>' +
+    '<div class="field" style="margin:0"><span>' + esc(t('audit.user')) + '</span><select id="auditActor" style="width:auto;min-width:150px"><option value="">' + esc(t('audit.allUsers')) + '</option>' +
+      auditActorNames().map(function(n){ return '<option value="' + esc(n) + '"' + (st.actor === n ? ' selected' : '') + '>' + esc(n) + '</option>'; }).join('') + '</select></div>' +
+    '<div class="field" style="margin:0"><span>' + esc(t('audit.action')) + '</span><select id="auditAction" style="width:auto;min-width:150px"><option value="">' + esc(t('audit.allActions')) + '</option>' +
+      AUDIT_ACTIONS.map(function(a){ return '<option value="' + esc(a) + '"' + (st.action === a ? ' selected' : '') + '>' + esc(a) + '</option>'; }).join('') + '</select></div>' +
+    '<div class="field" style="margin:0"><span>' + esc(t('audit.searchRecord')) + '</span><input type="text" id="auditQ" value="' + esc(st.q) + '" placeholder="' + esc(t('audit.searchRecord')) + '" style="min-width:140px"></div>' +
+    '</div>' +
+    '<div class="row wrap" style="gap:6px;margin-top:12px">' +
+    '<button class="btn" type="button" id="auditCsvBtn">' + esc(t('audit.exportCsv')) + '</button>' +
+    '<button class="btn" type="button" id="auditXlsxBtn">' + esc(t('audit.exportExcel')) + '</button>' +
+    (isOwner ? '<button class="btn danger" type="button" id="auditArchiveBtn">' + esc(t('audit.archive')) + '</button>' : '') +
+    '</div>' +
+    '<p class="muted" id="auditStale" style="margin:10px 0 0">' + esc(t('dashboard.synced', {time: syncTime()})) + '</p></div>' +
+    '<div id="auditTableWrap"></div>' +
+    '<div class="row" style="justify-content:center;margin-top:12px"><button class="btn hidden" type="button" id="auditMoreBtn">' + esc(t('audit.loadMore')) + '</button></div>';
+  const refetch = function(){
+    st.from = document.getElementById('auditFrom').value || tzMonthStart();
+    st.to = document.getElementById('auditTo').value || tzToday();
+    st.actor = document.getElementById('auditActor').value || '';
+    st.action = document.getElementById('auditAction').value || '';
+    st.q = (document.getElementById('auditQ').value || '').trim();
+    loadAuditPage(true);
+  };
+  ['auditFrom', 'auditTo', 'auditActor', 'auditAction'].forEach(function(id){
+    const el = document.getElementById(id);
+    if(el) el.addEventListener('change', refetch);
+  });
+  const qEl = document.getElementById('auditQ');
+  if(qEl) qEl.addEventListener('change', refetch);
+  document.getElementById('auditCsvBtn').addEventListener('click', exportAuditCsv);
+  document.getElementById('auditXlsxBtn').addEventListener('click', exportAuditExcel);
+  const archBtn = document.getElementById('auditArchiveBtn');
+  if(archBtn) archBtn.addEventListener('click', startAuditArchive);
+  document.getElementById('auditMoreBtn').addEventListener('click', function(){ loadAuditPage(false); });
+  loadAuditPage(true);
+}
+
+/* Keyset cursor for order occurred_at desc, created_at desc, id desc:
+   the next page is every row strictly below the last row in that order.
+   In fallback mode (no occurred_at column) the order is created_at desc,
+   id desc. Returns the parenthesised PostgREST `or` value. */
+function auditCursorValue(cur, fallback){
+  if(!cur) return '';
+  if(fallback){
+    return '(created_at.lt.' + cur.created_at + ',and(created_at.eq.' + cur.created_at + ',id.lt.' + cur.id + '))';
+  }
+  return '(occurred_at.lt.' + cur.occurred_at + ',and(occurred_at.eq.' + cur.occurred_at + ',created_at.lt.' + cur.created_at + '),and(occurred_at.eq.' + cur.occurred_at + ',created_at.eq.' + cur.created_at + ',id.lt.' + cur.id + '))';
+}
+
+function auditFetchUrl(cursor, fallback){
+  const st = auditState;
+  const fromIso = new Date(st.from + 'T00:00:00').toISOString();
+  const toIso = new Date(st.to + 'T23:59:59.999').toISOString();
+  const select = fallback
+    ? 'id,shop_id,branch_id,actor_id,actor_name,action,entity,entity_id,details,created_at'
+    : 'id,shop_id,branch_id,actor_id,actor_name,action,entity,entity_id,previous_data,new_data,details,occurred_at,created_at';
+  /* Fallback mode has no occurred_at column: filter on created_at
+     (server receipt time) instead — the range is the same month. */
+  const timeCol = fallback ? 'created_at' : 'occurred_at';
+  let url = SB_URL + '/rest/v1/audit_logs?select=' + encodeURIComponent(select) +
+    '&shop_id=eq.' + encodeURIComponent(activeShopId) +
+    '&' + timeCol + '=gte.' + encodeURIComponent(fromIso) +
+    '&' + timeCol + '=lte.' + encodeURIComponent(toIso);
+  if(st.actor) url += '&actor_name=eq.' + encodeURIComponent(st.actor);
+  if(st.action) url += '&action=eq.' + encodeURIComponent(st.action);
+  if(st.q) url += '&entity_id=ilike.' + encodeURIComponent('*' + st.q + '*');
+  url += '&order=' + (fallback ? 'created_at.desc,id.desc' : 'occurred_at.desc,created_at.desc,id.desc');
+  if(cursor) url += '&or=' + encodeURIComponent(auditCursorValue(cursor, fallback));
+  url += '&limit=' + AUDIT_PAGE;
+  return url;
+}
+
+function loadAuditPage(reset){
+  const st = auditState;
+  if(!st || st.loading) return;
+  if(!authSession || !activeShopId) return;
+  st.loading = true;
+  st.error = null; st.offline = false;
+  if(reset){ st.rows = []; st.cursor = null; st.hasMore = false; }
+  const wrap = document.getElementById('auditTableWrap');
+  if(reset && wrap) wrap.innerHTML = '<div class="empty"><p>…</p></div>';
+  const attempt = function(fallback){
+    return fetch(auditFetchUrl(reset ? null : st.cursor, fallback), { headers: sbHeaders(false) })
+      .then(function(r){
+        if(r.status === 401){ handleAuthError(401); throw new Error('audit 401'); }
+        if(r.status === 403){ handleAuthError(403); const e = new Error('audit 403'); e.status = 403; throw e; }
+        if(!r.ok) return r.text().then(function(txt){
+          const e = new Error('audit ' + r.status + ' ' + (txt || '').slice(0, 200));
+          e.status = r.status; e.body = txt || '';
+          throw e;
+        });
+        return r.json();
+      });
+  };
+  attempt(st.fallback).then(function(rows){
+    st.loading = false;
+    rows = rows || [];
+    st.rows = st.rows.concat(rows);
+    st.hasMore = rows.length === AUDIT_PAGE;
+    if(rows.length) st.cursor = rows[rows.length - 1];
+    renderAuditTable();
+  }).catch(function(e){
+    /* File 01 not run yet: the full select names columns that do not
+       exist (400 PGRST204) — retry once with the STEP 2 columns. */
+    if(!st.fallback && e && e.status === 400 && /previous_data|new_data|occurred_at|staff_id/.test(e.body || '')){
+      st.fallback = true;
+      st.loading = false;
+      loadAuditPage(true);
+      return;
+    }
+    st.loading = false;
+    if(e && (e instanceof TypeError || /failed to fetch|networkerror|load failed/i.test(String((e && e.message) || '')))) st.offline = true;
+    else st.error = e;
+    renderAuditTable();
+  });
+}
+
+function renderAuditTable(){
+  const st = auditState;
+  const wrap = document.getElementById('auditTableWrap');
+  const moreBtn = document.getElementById('auditMoreBtn');
+  const staleEl = document.getElementById('auditStale');
+  if(!wrap || !st) return;
+  if(staleEl) staleEl.textContent = st.offline ? t('audit.offline') : t('dashboard.synced', {time: syncTime()});
+  if(st.offline){
+    wrap.innerHTML = '<div class="empty"><h3>' + esc(t('audit.title')) + '</h3><p>' + esc(t('audit.offline')) + '</p></div>';
+    if(moreBtn) moreBtn.classList.add('hidden');
+    return;
+  }
+  if(st.error){
+    const msg = (st.error && st.error.status === 403) ? t('reports.forbidden') : t('audit.loadFailed');
+    wrap.innerHTML = '<div class="empty"><h3>' + esc(t('audit.title')) + '</h3><p>' + esc(msg) + '</p></div>';
+    if(moreBtn) moreBtn.classList.add('hidden');
+    return;
+  }
+  if(!st.rows.length){
+    wrap.innerHTML = '<div class="empty"><h3>' + esc(t('audit.title')) + '</h3><p>' + esc(t('audit.noRows')) + '</p></div>';
+    if(moreBtn) moreBtn.classList.add('hidden');
+    return;
+  }
+  let h = '<div style="overflow-x:auto"><table class="rep-table"><thead><tr>' +
+    '<th>' + esc(t('audit.occurred')) + '</th><th>' + esc(t('audit.user')) + '</th><th>' + esc(t('audit.action')) + '</th><th>' + esc(t('audit.record')) + '</th>' +
+    '</tr></thead><tbody>';
+  st.rows.forEach(function(r){
+    const when = r.occurred_at || r.created_at;
+    h += '<tr data-audit-row="' + esc(r.id) + '" style="cursor:pointer"><td>' + esc(when ? fmtDate(new Date(when).getTime()) : '') + '</td>' +
+      '<td>' + esc(r.actor_name || (r.actor_id ? String(r.actor_id).slice(0, 8) : '')) + '</td>' +
+      '<td>' + esc(r.action || '') + '</td>' +
+      '<td><strong>' + esc(r.entity_id || '') + '</strong>' + (r.entity ? '<br><small style="color:var(--dim)">' + esc(r.entity) + '</small>' : '') + '</td></tr>';
+  });
+  wrap.innerHTML = h + '</tbody></table></div>';
+  if(moreBtn) moreBtn.classList.toggle('hidden', !st.hasMore);
+  wrap.querySelectorAll('[data-audit-row]').forEach(function(tr){
+    tr.addEventListener('click', function(){ showAuditDetail(tr.dataset.auditRow); });
+  });
+}
+
+/* Row detail: previous/new as a readable diff — changed fields only,
+   unchanged fields hidden — plus the details context. */
+function auditDiffHtml(prev, next){
+  const keys = {};
+  [prev, next].forEach(function(o){ if(o && typeof o === 'object') Object.keys(o).forEach(function(k){ keys[k] = true; }); });
+  const ks = Object.keys(keys);
+  if(!ks.length) return '';
+  let h = '';
+  ks.forEach(function(k){
+    const a = prev ? prev[k] : undefined;
+    const b = next ? next[k] : undefined;
+    if(JSON.stringify(a) === JSON.stringify(b)) return; /* unchanged — hidden */
+    const fmt = function(v){ return v === undefined ? '—' : (typeof v === 'object' ? JSON.stringify(v) : String(v)); };
+    h += '<div class="list-row"><div class="grow"><strong>' + esc(k) + '</strong><small>' + esc(t('audit.previous')) + ': ' + esc(fmt(a)) + '<br>' + esc(t('audit.new')) + ': ' + esc(fmt(b)) + '</small></div></div>';
+  });
+  return h;
+}
+
+function showAuditDetail(id){
+  const st = auditState;
+  const r = st && st.rows.find(function(x){ return String(x.id) === String(id); });
+  if(!r) return;
+  const when = r.occurred_at || r.created_at;
+  const details = (r.details && typeof r.details === 'object')
+    ? Object.keys(r.details).map(function(k){ return '<div class="list-row"><div class="grow"><strong>' + esc(k) + '</strong><small>' + esc(typeof r.details[k] === 'object' ? JSON.stringify(r.details[k]) : String(r.details[k])) + '</small></div></div>'; }).join('')
+    : '';
+  openModal(
+    '<header><h2>' + esc(r.action || t('audit.title')) + '</h2><button class="btn icon-btn" type="button" data-close>✕</button></header>' +
+    '<p class="muted">' + esc((r.actor_name || '') + (when ? ' · ' + fmtDate(new Date(when).getTime()) : '') + (r.entity ? ' · ' + r.entity + ' ' + (r.entity_id || '') : '')) + '</p>' +
+    (r.previous_data || r.new_data ? auditDiffHtml(r.previous_data, r.new_data) : '') +
+    (details ? '<h3 style="margin:14px 0 6px">' + esc(t('audit.details')) + '</h3>' + details : '')
+  );
+}
+
+/* Exports cover the rows LOADED in the viewer (all pages fetched with
+   Load more), not the whole table — the viewer never pretends to export
+   rows it has not read. */
+function auditExportRows(){
+  const st = auditState;
+  return (st && st.rows) || [];
+}
+function auditCsvData(rows){
+  const labels = [t('audit.occurred'), t('audit.user'), t('audit.action'), t('audit.record'), t('audit.previous'), t('audit.new')];
+  const data = rows.map(function(r){
+    return [r.occurred_at || r.created_at || '', r.actor_name || r.actor_id || '', r.action || '', (r.entity || '') + ':' + (r.entity_id || ''), r.previous_data ? JSON.stringify(r.previous_data) : '', r.new_data ? JSON.stringify(r.new_data) : ''];
+  });
+  return {labels: labels, rows: data};
+}
+function exportAuditCsv(){
+  const d = auditCsvData(auditExportRows());
+  downloadCsv('audit-log-' + (auditState ? auditState.to : tzToday()) + '.csv', d.labels, d.rows);
+  toast(t('orders.exported'));
+}
+function exportAuditExcel(){
+  const d = auditCsvData(auditExportRows());
+  const xrows = [d.labels.map(function(l){ return xS(l, 1); })];
+  d.rows.forEach(function(r){ xrows.push(r.map(function(v){ return xS(v); })); });
+  downloadBlob('audit-log-' + (auditState ? auditState.to : tzToday()) + '.xlsx', buildReportXlsx([{name: 'Audit Log', cols: [{w: 20}, {w: 18}, {w: 24}, {w: 24}, {w: 40}, {w: 40}], rows: xrows}]));
+  toast(t('orders.exported'));
+}
+
+/* Archive (owner only, retention 5 years — design §7): the button first
+   exports every row older than 5 years (created_at, server receipt time
+   — occurred_at is client-supplied and backdatable, so the purge cuts
+   on created_at), THEN asks for a typed ARCHIVE confirmation, then
+   calls archive_audit_logs. The result (rows_deleted) is shown and the
+   list reloads, so the surviving audit.archived row appears at the top. */
+function startAuditArchive(){
+  if(activeRole() !== 'owner') return;
+  const btn = document.getElementById('auditArchiveBtn');
+  if(btn) btn.disabled = true;
+  const before = new Date();
+  before.setFullYear(before.getFullYear() - 5);
+  const beforeIso = before.toISOString();
+  const archiveFetchRows = function(fallback){
+    const select = fallback
+      ? 'id,shop_id,actor_id,actor_name,action,entity,entity_id,details,created_at'
+      : 'id,shop_id,actor_id,actor_name,action,entity,entity_id,previous_data,new_data,details,occurred_at,created_at';
+    const base = SB_URL + '/rest/v1/audit_logs?select=' + encodeURIComponent(select) + '&shop_id=eq.' + encodeURIComponent(activeShopId) + '&created_at=lt.' + encodeURIComponent(beforeIso) + '&order=created_at.desc,id.desc';
+    return fetchPagedJson(base);
+  };
+  /* File 01 not run yet: the full select names columns that do not exist
+     (400) — retry once with the STEP 2 columns. */
+  archiveFetchRows(false).catch(function(e){
+    if(e && /sb 400/.test(String((e && e.message) || ''))) return archiveFetchRows(true);
+    throw e;
+  }).then(function(rows){
+    rows = rows || [];
+    if(!rows.length){
+      if(btn) btn.disabled = false;
+      toast(t('audit.noRows'));
+      return;
+    }
+    const d = auditCsvData(rows);
+    downloadCsv('audit-archive-' + beforeIso.slice(0, 10) + '.csv', d.labels, d.rows);
+    if(btn) btn.disabled = false;
+    openModal(
+      '<header><h2>' + esc(t('audit.archive')) + '</h2><button class="btn icon-btn" type="button" data-close>✕</button></header>' +
+      '<p>' + esc(t('audit.archiveConfirm')) + '</p>' +
+      '<p class="muted">' + esc(rows.length + ' · ' + t('audit.occurred') + ' < ' + beforeIso.slice(0, 10)) + '</p>' +
+      '<div class="field"><span>ARCHIVE</span><input type="text" id="auditArchiveInput" autocomplete="off"></div>' +
+      '<p class="muted hidden" id="auditArchiveErr" style="color:var(--danger)"></p>' +
+      '<div class="form-actions"><button class="btn" type="button" data-close>' + esc(t('common.cancel')) + '</button>' +
+      '<button class="btn danger" type="button" id="auditArchiveConfirm">' + esc(t('audit.archive')) + '</button></div>'
+    );
+    document.getElementById('auditArchiveConfirm').addEventListener('click', function(){
+      const v = (document.getElementById('auditArchiveInput').value || '').trim();
+      if(v !== 'ARCHIVE'){
+        const err = document.getElementById('auditArchiveErr');
+        if(err){ err.textContent = t('audit.archiveConfirm'); err.classList.remove('hidden'); }
+        return;
+      }
+      sbRpc('archive_audit_logs', {p_shop_id: activeShopId, p_before: beforeIso, p_archived: true}).then(function(res){
+        closeModal();
+        const deleted = (res && res.rows_deleted) || 0;
+        toast(t('audit.archived', {count: deleted}));
+        loadAuditPage(true);
+      }).catch(function(e){
+        const err = document.getElementById('auditArchiveErr');
+        if(err){ err.textContent = rpcErrorMessage(e) || t('audit.loadFailed'); err.classList.remove('hidden'); }
+      });
+    });
+  }).catch(function(){
+    if(btn) btn.disabled = false;
+    toast(t('audit.loadFailed'));
+  });
 }
 
 /* ================= Offline mirror (§7) ================= */

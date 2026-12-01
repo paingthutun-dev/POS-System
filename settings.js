@@ -223,6 +223,10 @@ function showRestoreSummary(v){
 
 function doRestore(data){
   if(deny('backup_restore')) return;
+  /* Stage 5d: counts only, never row contents — computed from the
+     restore file before the local data is replaced. */
+  var rTables = Object.keys(data || {});
+  var rRows = rTables.reduce(function(n, k){ var v = data[k]; return n + (Array.isArray(v) ? v.length : 1); }, 0);
   /* Safety copy of the CURRENT data first, then replace. */
   downloadJson(backupFilename('pos-backup-before-restore'), backupEnvelope());
   const restored = JSON.parse(JSON.stringify(data));
@@ -250,6 +254,8 @@ function doRestore(data){
     applyLang();
     showView(landingView());
     toast(t('backup.restored'));
+    /* Stage 5d: logged only after the restore completes successfully. */
+    logAudit('backup.restored', 'shops', activeShopId, null, {tables: rTables, rows: rRows}, null);
     retryPendingPhotos();
     updateSyncCounts().then(function(){ setSyncStatus(computeStatus()); });
   });
@@ -323,8 +329,13 @@ function openCustomerForm(id){
   if(del) del.addEventListener('click', function(){
     if(deny('customers_delete')) return;
     if(!confirm(t('common.confirmDelete'))) return;
+    /* Stage 5d: capture the row BEFORE it is filtered out. Customer
+       creation is NOT logged (no such action in the catalog — do not
+       log it under a wrong action). */
+    const deletedCust = Object.assign({}, c);
     DB.customers = DB.customers.filter(function(x){ return x.id !== c.id; });
     save([{ op: 'delete', table: 'customers', rowId: c.id }]);
+    logAudit('customer.deleted', 'customers', c.id, deletedCust, null, null);
     closeModal(); renderCustomers(); toast(t('customers.deleted'));
   });
 }
@@ -415,8 +426,14 @@ function renderSettingsForm(){
     b.addEventListener('click', function(){
       if(deny('staff_manage')) return;
       if(!confirm(t('common.confirmDelete'))) return;
+      /* Stage 5d: capture the row BEFORE it is filtered out. Role /
+         suspend / reactivate / link are RPC-audited (shop.member.*) —
+         only create/delete are logged here. */
+      const deletedStaff = DB.staff.find(function(x){ return x.id === b.dataset.delStaff; });
+      const deletedSnap = deletedStaff ? Object.assign({}, deletedStaff) : null;
       DB.staff = DB.staff.filter(function(x){ return x.id !== b.dataset.delStaff; });
       save([{ op: 'delete', table: 'staff', rowId: b.dataset.delStaff }]);
+      logAudit('staff.deleted', 'staff', b.dataset.delStaff, deletedSnap, null, null);
       renderSettingsForm(); toast(t('staff.deleted'));
     });
   });
@@ -619,6 +636,9 @@ function openStaffForm(){
     const newStaff = { id: uid('s'), name: name, role: role, email: email, active: true, branchId: branchId, authUid: '' };
     DB.staff.push(newStaff);
     save([{ op: 'upsert', table: 'staff', row: newStaff, payload: toStaffRow(newStaff) }]);
+    /* Stage 5d: staff.created. There is no staff edit form (role changes
+       go through set_member_role(), RPC-audited as shop.member.role). */
+    logAudit('staff.created', 'staff', newStaff.id, null, Object.assign({}, newStaff), null);
     closeModal(); renderSettingsForm();
     if(email) toast(t('staff.linkHint', {email: email}));
     else toast(t('staff.saved'));
@@ -627,6 +647,10 @@ function openStaffForm(){
 
 function saveSettings(){
   if(deny('settings_shop')) return;
+  /* Stage 5d: snapshot the six audited keys BEFORE the assignments, so
+     the diff is the change itself. Language/theme are device-local and
+     are not logged; invoicePrefix is not in the audited key list. */
+  var oldSettings = {storeName: DB.settings.storeName, address: DB.settings.address, phone: DB.settings.phone, currency: DB.settings.currency, taxRate: DB.settings.taxRate, receiptSize: DB.settings.receiptSize};
   DB.settings.storeName = document.getElementById('setStoreName').value.trim() || DB.settings.storeName;
   DB.settings.address = document.getElementById('setAddress').value.trim();
   DB.settings.phone = document.getElementById('setPhone').value.trim();
@@ -641,6 +665,15 @@ function saveSettings(){
      upsert carries the store-shaped row so the store and the outbox
      agree. */
   save([{ op: 'upsert', table: 'app_settings', row: Object.assign({ shopId: activeShopId || 'local' }, DB.settings), payload: toAppSettingsRow(DB), conflict: 'shop_id', rowId: activeShopId }]);
+  /* Stage 5d: log only the keys that actually changed; entity_id is the
+     shop id (settings are per-shop). No change, no row. */
+  var changedPrev = {}, changedNext = {};
+  ['storeName','address','phone','currency','taxRate','receiptSize'].forEach(function(k){
+    if(oldSettings[k] !== DB.settings[k]){ changedPrev[k] = oldSettings[k]; changedNext[k] = DB.settings[k]; }
+  });
+  if(Object.keys(changedNext).length){
+    logAudit('settings.changed', 'app_settings', activeShopId, changedPrev, changedNext, {keys: Object.keys(changedNext)});
+  }
   applyLang(); toast(t('settings.saved'));
 }
 

@@ -1295,15 +1295,22 @@ function discardEntryNow(e){
     toast(t('sync.entryDiscarded'));
   });
 }
-/* The discard itself is on the record (design §8.2): an audit_logs row.
-   Best effort — a failed insert never blocks the discard. */
+/* The discard itself is on the record (design §8.2): a log_audit() row.
+   Best effort — a failed write never blocks the discard. Stage 5d: the
+   old direct PostgREST INSERT into audit_logs is GONE — file 01 drops
+   the "audit_logs insert member" policy, so a direct insert is DENIED
+   after the SQL runs. The discard now calls log_audit() with action
+   'sync.outbox_discarded' (02 §4; the STEP 7 draft string
+   'outbox_entry_discarded' is renamed, dot notation). occurred_at is
+   the entry's original created_at, so the row is dated when the entry
+   was queued, not when it was discarded. */
 function auditDiscard(entry){
   if(!authSession || !activeShopId) return Promise.resolve();
-  return fetch(SB_URL + '/rest/v1/audit_logs', {
-    method: 'POST',
-    headers: Object.assign(sbHeaders(true), { 'Prefer': 'return=minimal' }),
-    body: JSON.stringify({ shop_id: activeShopId, actor_id: authUid(), action: 'outbox_entry_discarded', entity: (entry.table || entry.rpc || 'outbox'), details: { op: entry.op, table: entry.table || null, rpc: entry.rpc || null, row_id: entry.row_id || entry.localOrderId || null, error: entry.last_error || null } })
-  }).catch(function(){});
+  return logAudit('sync.outbox_discarded', 'outbox', String(entry.seq),
+    null,
+    {op: entry.op, table: entry.table || null, rpc: entry.rpc || null, row_id: entry.row_id || entry.localOrderId || null},
+    {reason: 'user discarded', attempts: entry.attempts || 0},
+    entry.created_at || null);
 }
 function viewConflict(logId){
   if(!USE_IDB) return;

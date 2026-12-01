@@ -828,6 +828,12 @@ function openBranchSwitcher(){
 }
 
 function signOut(){
+  /* Stage 5d: the logout row is written BEFORE the session is cleared
+     (it needs the token) and is never awaited — the UI must not wait
+     for the network to sign out. If the call fails there is no session
+     left to retry with: the row is lost (the one accepted loss,
+     design §6.2). */
+  if(authSession && activeShopId) logAudit('auth.logout', 'auth.users', authUid(), null, null, {email: (authSession.email || '')});
   /* Stage 5b: stop the flush timer, but do NOT erase the outbox — the
      queued work belongs to this shop and must flush after the next
      sign-in. */
@@ -868,6 +874,12 @@ function doLogin(){
   authLogin(email, password).then(function(){
     document.getElementById('loginPassword').value = '';
     enterApp();
+    /* Stage 5d: auth.login needs the active shop, which resolves inside
+       enterApp() — log once the membership has resolved. A multi-shop
+       user who has not picked a shop yet (or an account with no
+       membership) has no shop to log against, so that login leaves no
+       row; the session itself is still recorded server-side. */
+    resolveMembership().then(function(){ if(activeShopId) logAudit('auth.login', 'auth.users', authUid(), null, null, {email: email}); });
   }).catch(function(e){
     err.textContent = (e && e.status === 400) ? t('login.invalid') : t('login.failed');
     err.classList.remove('hidden');
@@ -1003,7 +1015,14 @@ function doSignup(){
   authSignup(email, password, displayName).then(function(res){
     document.getElementById('loginPassword').value = '';
     document.getElementById('loginConfirmPassword').value = '';
-    if(res.signedIn){ enterApp(); return; }
+    /* Stage 5d: only a session-backed sign-up is logged (auth.registered).
+       When GoTrue returns no session (email confirmation required) there
+       is no auth.uid() to write with — skip the call, do not fake it. */
+    if(res.signedIn){
+      enterApp();
+      resolveMembership().then(function(){ if(activeShopId) logAudit('auth.registered', 'auth.users', authUid(), null, null, {email: email}); });
+      return;
+    }
     /* Confirmation email sent: show it plainly and go back to sign-in —
        the new shop signs in after tapping the link in the email. */
     note.textContent = t('login.confirmEmailSent');
@@ -1053,6 +1072,9 @@ function doChangePassword(){
     np.value = ''; cp.value = '';
     msg.style.color = 'var(--accent-strong)';
     msg.textContent = t('login.pwChanged');
+    /* Stage 5d: never log the old or new password — the email is the
+       only detail. */
+    logAudit('auth.password_changed', 'auth.users', authUid(), null, null, {email: (authSession && authSession.email) || ''});
   }).catch(function(e){
     msg.style.color = 'var(--danger)';
     msg.textContent = (e && (e.status === 401 || e.status === 403)) ? t('login.pwSessionExpired') : t('login.pwChangeFailed');
