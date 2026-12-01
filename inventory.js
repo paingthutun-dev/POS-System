@@ -124,7 +124,9 @@ function renderProducts(){
   if(prodPage > totalPages) prodPage = totalPages;
   if(prodPage < 1) prodPage = 1;
   if(!total){
-    document.getElementById('productList').innerHTML = '<div class="empty"><h3>' + esc(t('pos.noProduct')) + '</h3></div>';
+    document.getElementById('productList').innerHTML = '<div class="empty"><h3>' + esc(t('pos.noProduct')) + '</h3><button class="btn primary" type="button" id="emptyAddProduct">' + esc(t('products.addFirst')) + '</button></div>';
+    const eb = document.getElementById('emptyAddProduct');
+    if(eb) eb.addEventListener('click', function(){ openProductForm(null); });
     return;
   }
   const headHtml = '<div class="prod-thead">' +
@@ -173,16 +175,19 @@ function renderProducts(){
       if(deny('products_manage')) return;
       const p = prodById(b.dataset.deleteProduct);
       if(!p) return;
-      if(!confirm(t('common.confirmDelete'))) return;
-      if(p.photo) sbStorageDelete(photoPathFromUrl(p.photo));
-      /* Stage 5d: capture the row BEFORE it is filtered out. */
-      const deletedSnap = productSnapshot(p);
-      DB.products = DB.products.filter(function(x){ return x.id !== p.id; });
-      /* Stage 5b: a delete is an outbox entry (tombstone + sync_delete
-         on flush) — the row is gone locally at once. */
-      save([{ op: 'delete', table: 'products', rowId: p.id }]);
-      logAudit('product.deleted', 'products', p.id, deletedSnap, null, null);
-      renderProducts(); toast(t('products.deleted'));
+      openConfirmSheet({ title: t('confirm.deleteProduct'), body: t('confirm.deleteProductBody', {name: p.name}),
+        onConfirm: function(){
+          if(p.photo) sbStorageDelete(photoPathFromUrl(p.photo));
+          /* Stage 5d: capture the row BEFORE it is filtered out. */
+          const deletedSnap = productSnapshot(p);
+          DB.products = DB.products.filter(function(x){ return x.id !== p.id; });
+          /* Stage 5b: a delete is an outbox entry (tombstone + sync_delete
+             on flush) — the row is gone locally at once. */
+          save([{ op: 'delete', table: 'products', rowId: p.id }]);
+          logAudit('product.deleted', 'products', p.id, deletedSnap, null, null);
+          renderProducts(); toast(t('products.deleted'));
+        }
+      });
     });
   });
 }
@@ -238,9 +243,15 @@ function openProductForm(id){
   );
   document.getElementById('pfSave').addEventListener('click', function(){
     if(deny('products_manage')) return;
+    const saveBtn = document.getElementById('pfSave');
+    busyBtn(saveBtn, true, '…');
+    clearFieldError('pfName'); clearFieldError('pfPrice');
     const name = document.getElementById('pfName').value.trim();
     const price = parseFloat(document.getElementById('pfPrice').value);
-    if(!name || !(price >= 0)){ toast(t('common.required')); return; }
+    let firstBad = null;
+    if(!name){ markFieldRequired('pfName', t('products.productName')); firstBad = firstBad || document.getElementById('pfName'); }
+    if(!(price >= 0)){ markFieldRequired('pfPrice', t('products.sellingPrice')); firstBad = firstBad || document.getElementById('pfPrice'); }
+    if(firstBad){ busyBtn(saveBtn, false); firstBad.focus(); return; }
     const disc = parseFloat(document.getElementById('pfDisc').value);
     const costEl = document.getElementById('pfCost');
     const supEl = document.getElementById('pfSupplier');
@@ -311,7 +322,7 @@ function openProductForm(id){
         logAudit('product.price_changed', 'products', savedProduct.id, oldP, newP, {product_name: savedProduct.name});
       }
     }
-    closeModal(); renderProducts(); toast(t('products.saved'));
+    closeModal(); renderProducts(); flashSavedRow('productList', 'data-edit-product', savedProduct.id);
   });
   document.getElementById('pfScanBtn').addEventListener('click', function(){ openScanner('product'); });
   /* Photo: file input with accept="image/*" and NO capture attribute, so
@@ -334,20 +345,23 @@ function openProductForm(id){
     ev.target.value = ''; /* allow picking the same file again */
     if(!f) return;
     compressPhoto(f).then(function(res){ photoData = res.uri; photoBlob = res.blob; updatePhotoPreview(); })
-      .catch(function(){ toast(t('products.photoError')); });
+      .catch(function(){ toast(t('products.photoError'), 'error'); });
   });
   document.getElementById('pfPhotoRemove').addEventListener('click', function(){ photoData = ''; photoBlob = null; updatePhotoPreview(); });
   const del = document.getElementById('pfDelete');
   if(del) del.addEventListener('click', function(){
     if(deny('products_manage')) return;
-    if(!confirm(t('common.confirmDelete'))) return;
-    if(p.photo) sbStorageDelete(photoPathFromUrl(p.photo));
-    /* Stage 5d: capture the row BEFORE it is filtered out. */
-    const deletedSnap = productSnapshot(p);
-    DB.products = DB.products.filter(function(x){ return x.id !== p.id; });
-    save([{ op: 'delete', table: 'products', rowId: p.id }]);
-    logAudit('product.deleted', 'products', p.id, deletedSnap, null, null);
-    closeModal(); renderProducts(); toast(t('products.deleted'));
+    openConfirmSheet({ title: t('confirm.deleteProduct'), body: t('confirm.deleteProductBody', {name: p.name}),
+      onConfirm: function(){
+        if(p.photo) sbStorageDelete(photoPathFromUrl(p.photo));
+        /* Stage 5d: capture the row BEFORE it is filtered out. */
+        const deletedSnap = productSnapshot(p);
+        DB.products = DB.products.filter(function(x){ return x.id !== p.id; });
+        save([{ op: 'delete', table: 'products', rowId: p.id }]);
+        logAudit('product.deleted', 'products', p.id, deletedSnap, null, null);
+        closeModal(); renderProducts(); toast(t('products.deleted'));
+      }
+    });
   });
 }
 
@@ -453,6 +467,7 @@ function showImportSummary(plan){
     '<button class="btn primary" type="button" id="confirmImportBtn">' + esc(t('products.importBtn')) + '</button></div>'
   );
   document.getElementById('confirmImportBtn').addEventListener('click', function(){
+    busyBtn(document.getElementById('confirmImportBtn'), true, '…');
     closeModal();
     doImportProducts(plan);
   });
@@ -488,11 +503,11 @@ function onImportCsvPicked(e){
   const reader = new FileReader();
   reader.onload = function(){
     const plan = parseCsvProducts(String(reader.result || ''));
-    if(!plan){ toast(t('products.importInvalid')); return; }
+    if(!plan){ toast(t('products.importInvalid'), 'error'); return; }
     if(!plan.adds.length && !plan.updates.length && !plan.skipped.length){ toast(t('products.importNoRows')); return; }
     showImportSummary(plan);
   };
-  reader.onerror = function(){ toast(t('products.importInvalid')); };
+  reader.onerror = function(){ toast(t('products.importInvalid'), 'error'); };
   reader.readAsText(file);
 }
 
@@ -673,21 +688,23 @@ function saveMovement(){
   const note = document.getElementById('moveNote').value.trim();
   const unitCostEl = document.getElementById('moveUnitCost');
   const unitCost = unitCostEl ? (parseFloat(unitCostEl.value) || null) : null;
-  if((type === 'adjust_in' || type === 'adjust_out') && !note){ toast(t('inventory.reasonRequired')); return; }
+  if((type === 'adjust_in' || type === 'adjust_out') && !note){ toast(t('inventory.reasonRequired'), 'error'); return; }
   const signed = (type === 'stock_out' || type === 'adjust_out') ? -qty : qty;
-  if(signed < 0 && qty > availableStock(p)){ toast(t('sync.reservedOut', {count: availableStock(p)})); return; }
+  if(signed < 0 && qty > availableStock(p)){ toast(t('sync.reservedOut', {count: availableStock(p)}), 'error'); return; }
   const btn = document.getElementById('moveSaveBtn');
-  if(btn) btn.disabled = true;
+  busyBtn(btn, true, '…');
   const movement = { id: uid('m'), productId: p.id, type: type, quantity: signed, previousStock: p.stock, newStock: p.stock + signed, reference: '', note: note, staffId: (loadMembership() && loadMembership().staffId) || null, unitCost: unitCost, createdAt: Date.now(), syncStatus: 'pending' };
   DB.movements.unshift(movement);
-  save([
+  const savedP = save([
     { op: 'put', table: 'inventory_movements', row: movement },
     { op: 'rpc', rpc: 'record_stock_movement', args: { p_shop_id: activeShopId, p_branch_id: activeBranchId, p_product_id: p.id, p_type: type, p_qty: qty, p_unit_cost: unitCost, p_reference: null, p_note: (note || null) }, idempotency_key: uuidv4(), kind: 'movement', localMovementId: movement.id }
   ]);
   document.getElementById('moveForm').classList.add('hidden');
   moveProductId = null;
-  renderInventory(); toast(t('inventory.updated'));
-  if(btn) btn.disabled = false;
+  renderInventory(); flashSavedRow('stockList', 'data-stock', p.id);
+  /* Stage 6 (A1): the disable actually awaits the write now — the old
+     code re-enabled synchronously, so a slow write had no protection. */
+  if(savedP && savedP.then) savedP.then(function(){ busyBtn(btn, false); }, function(){ busyBtn(btn, false); });
   scheduleFlush();
 }
 
@@ -799,12 +816,12 @@ function openTransferModal(){
        once when it exceeds the available stock. */
     if(from === activeBranchId && p && qty > availableStock(p)){ toast(t('sync.reservedOut', {count: availableStock(p)})); return; }
     const btn = document.getElementById('trSave');
-    btn.disabled = true;
+    busyBtn(btn, true, '…');
     /* Stage 5b: the transfer is queued; the reply applies the source
        branch's new stock on flush (applyTransferReply). */
-    save([{ op: 'rpc', rpc: 'transfer_stock', args: { p_shop_id: activeShopId, p_from_branch_id: from, p_to_branch_id: to, p_product_id: pid, p_qty: qty, p_note: (note || null) }, idempotency_key: uuidv4(), kind: 'transfer', localProductId: pid, localBranchId: from }]);
+    const savedP = save([{ op: 'rpc', rpc: 'transfer_stock', args: { p_shop_id: activeShopId, p_from_branch_id: from, p_to_branch_id: to, p_product_id: pid, p_qty: qty, p_note: (note || null) }, idempotency_key: uuidv4(), kind: 'transfer', localProductId: pid, localBranchId: from }]);
     closeModal(); renderInventory(); toast(t('inventory.transferDone'));
-    btn.disabled = false;
+    if(savedP && savedP.then) savedP.then(function(){ if(btn.isConnected) busyBtn(btn, false); }, function(){ if(btn.isConnected) busyBtn(btn, false); });
     scheduleFlush();
   });
 }
@@ -853,22 +870,28 @@ function openSupplierForm(id){
   );
   document.getElementById('supSave').addEventListener('click', function(){
     if(deny('stock_manage')) return;
+    const saveBtn = document.getElementById('supSave');
+    busyBtn(saveBtn, true, '…');
+    clearFieldError('supName');
     const name = document.getElementById('supName').value.trim();
-    if(!name){ toast(t('common.required')); return; }
+    if(!name){ markFieldRequired('supName', t('products.productName')); busyBtn(saveBtn, false); document.getElementById('supName').focus(); return; }
     const data = { name: name, phone: document.getElementById('supPhone').value.trim(), email: document.getElementById('supEmail').value.trim(), address: document.getElementById('supAddress').value.trim(), notes: document.getElementById('supNotes').value.trim(), active: true };
     let savedSup = s;
     if(s) Object.assign(s, data);
     else { savedSup = Object.assign({ id: uuidv4() }, data); (DB.suppliers = DB.suppliers || []).push(savedSup); } /* suppliers.id is uuid — uid('sup') text is rejected on push */
     save([{ op: 'upsert', table: 'suppliers', row: savedSup, payload: toSupplierRow(savedSup) }]);
-    closeModal(); renderSuppliers(); toast(t('inventory.updated'));
+    closeModal(); renderSuppliers(); flashSavedRow('supplierList', 'data-supplier', savedSup.id);
   });
   const del = document.getElementById('supDelete');
   if(del) del.addEventListener('click', function(){
     if(deny('stock_manage')) return;
-    if(!confirm(t('common.confirmDelete'))) return;
-    DB.suppliers = DB.suppliers.filter(function(x){ return x.id !== s.id; });
-    save([{ op: 'delete', table: 'suppliers', rowId: s.id }]);
-    closeModal(); renderSuppliers(); toast(t('products.deleted'));
+    openConfirmSheet({ title: t('confirm.deleteSupplier'), body: t('confirm.deleteSupplierBody', {name: s.name}),
+      onConfirm: function(){
+        DB.suppliers = DB.suppliers.filter(function(x){ return x.id !== s.id; });
+        save([{ op: 'delete', table: 'suppliers', rowId: s.id }]);
+        closeModal(); renderSuppliers(); toast(t('products.deleted'));
+      }
+    });
   });
 }
 
@@ -960,6 +983,7 @@ function openPoForm(id){
   });
   document.getElementById('poSave').addEventListener('click', function(){
     if(deny('stock_manage')) return;
+    busyBtn(document.getElementById('poSave'), true, '…');
     const supId = document.getElementById('poSupplier').value || null;
     const statusEl = document.getElementById('poStatus');
     const status = po ? po.status : (statusEl ? statusEl.value : 'draft');
@@ -977,7 +1001,7 @@ function openPoForm(id){
       const oldLine = po ? (DB.purchaseOrderItems || []).find(function(x){ return x.id === lineId; }) : null;
       newLines.push({ id: lineId, purchaseOrderId: po ? po.id : null, productId: pid, productName: p ? p.name : '', quantity: qty, unitCost: cost, receivedQty: (oldLine ? oldLine.receivedQty : 0), lineTotal: round2(qty * cost) }); /* purchase_order_items.id is uuid */
     });
-    if(!newLines.length){ toast(t('common.required')); return; }
+    if(!newLines.length){ toast(t('common.fieldRequired', {field: t('products.title')}), 'error'); busyBtn(document.getElementById('poSave'), false); return; }
     const total = round2(newLines.reduce(function(s, l){ return s + l.lineTotal; }, 0));
     const saveLocal = function(poNumber){
       let savedPo = po;
@@ -1000,7 +1024,7 @@ function openPoForm(id){
       newLines.forEach(function(l){ changes.push({ op: 'upsert', table: 'purchase_order_items', row: l, payload: toPurchaseOrderItemRow(l) }); });
       removed.forEach(function(it){ changes.push({ op: 'delete', table: 'purchase_order_items', rowId: it.id }); });
       save(changes);
-      closeModal(); renderPurchaseOrders(); toast(t('inventory.updated'));
+      closeModal(); renderPurchaseOrders(); flashSavedRow('poList', 'data-po', savedPo.id);
     };
     if(po) saveLocal(po.poNumber);
     else if(authSession && activeShopId){
@@ -1015,7 +1039,8 @@ function openPoForm(id){
   const del = document.getElementById('poDelete');
   if(del) del.addEventListener('click', function(){
     if(deny('settings_shop')) return;
-    if(!confirm(t('common.confirmDelete'))) return;
+    openConfirmSheet({ title: t('confirm.deletePurchaseOrder'), body: t('confirm.deletePurchaseOrderBody', {name: po.poNumber}),
+      onConfirm: function(){
     DB.purchaseOrders = DB.purchaseOrders.filter(function(x){ return x.id !== po.id; });
     const poLines = (DB.purchaseOrderItems || []).filter(function(it){ return it.purchaseOrderId === po.id; });
     DB.purchaseOrderItems = (DB.purchaseOrderItems || []).filter(function(it){ return it.purchaseOrderId !== po.id; });
@@ -1029,6 +1054,8 @@ function openPoForm(id){
     poLines.forEach(function(it){ changes.push({ op: 'delete', table: 'purchase_order_items', rowId: it.id }); });
     save(changes);
     closeModal(); renderPurchaseOrders(); toast(t('products.deleted'));
+      }
+    });
   });
 }
 

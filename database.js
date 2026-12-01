@@ -86,7 +86,7 @@ function ensureCollections(db){
 }
 
 function persistLocal(){
-  try{ localStorage.setItem(KEY, JSON.stringify(DB)); }catch(e){}
+  try{ localStorage.setItem(KEY, JSON.stringify(DB)); }catch(e){ logSwallowed('persistLocal', e); }
 }
 
 /* ================= Stage 5b — IndexedDB (Dexie) + outbox ================= */
@@ -235,8 +235,8 @@ function migrateLocalToIdb(){
       /* Keep the old blob as the rollback (.bak) until the first green
          sync deletes it (sync.js: after the first successful post-
          migration sync). The original key stays until then too. */
-      try{ localStorage.setItem(KEY + '.bak', localStorage.getItem(KEY) || JSON.stringify(db)); }catch(e){}
-      try{ localStorage.removeItem(OUTBOX_KEY); }catch(e){}
+      try{ localStorage.setItem(KEY + '.bak', localStorage.getItem(KEY) || JSON.stringify(db)); }catch(e){ logSwallowed('migrationBackup', e); }
+      try{ localStorage.removeItem(OUTBOX_KEY); }catch(e){ logSwallowed('migrationOutbox', e); }
       idbMigrationDone = true;
       USE_IDB = true;
       return true;
@@ -325,7 +325,7 @@ function save(changes){
         const d = (raw && Array.isArray(raw.items)) ? raw : { shopId: activeShopId || loadLocalShopId(), items: [] };
         d.items.push({ payload: ch.args || ch.payload || null, key: ch.idempotency_key || null, rpc: ch.rpc, kind: ch.kind || null, localOrderId: ch.localOrderId || null, localMovementId: ch.localMovementId || null, createdAt: Date.now() });
         localStorage.setItem(OUTBOX_KEY, JSON.stringify(d));
-      }catch(e){}
+      }catch(e){ logSwallowed('legacyOutbox', e); }
     });
     persistLocal();
     retryPendingPhotos();
@@ -402,7 +402,7 @@ function rebuildReservations(){
       }
     });
     pendingReservations = map;
-  }).catch(function(){ pendingReservations = {}; });
+  }).catch(function(e){ logSwallowed('reservations', e); pendingReservations = {}; });
 }
 function updateReservationCache(){ return rebuildReservations(); }
 function reservedQty(productId){ return pendingReservations[productId] || 0; }
@@ -505,7 +505,7 @@ function logAudit(action, entity, entityId, previous, next, details, occurredAt)
          after the next sign-in) and 429/5xx (transient: queue it). */
       return r.text().then(function(){
         if(r.status === 401 || r.status === 429 || r.status >= 500){
-          return save([{ op: 'rpc', rpc: 'log_audit', args: body, kind: 'audit' }]).catch(function(){});
+          return save([{ op: 'rpc', rpc: 'log_audit', args: body, kind: 'audit' }]).catch(function(e){ logSwallowed('logAuditQueue', e); });
         }
         if(typeof logSyncEvent === 'function') logSyncEvent({ op: 'rpc', rpc: 'log_audit' }, 'failed', 'audit ' + r.status + ' ' + action);
       });
@@ -513,7 +513,7 @@ function logAudit(action, entity, entityId, previous, next, details, occurredAt)
       /* Network failure (or a save() failure above is already swallowed):
          queue for retry — occurred_at is already in the body. A fetch
          rejection means the request never reached the server. */
-      try{ return save([{ op: 'rpc', rpc: 'log_audit', args: body, kind: 'audit' }]).catch(function(){}); }catch(e){ return Promise.resolve(); }
+      try{ return save([{ op: 'rpc', rpc: 'log_audit', args: body, kind: 'audit' }]).catch(function(e2){ logSwallowed('logAuditQueue', e2); }); }catch(e){ return Promise.resolve(); }
     });
   }catch(e){ return Promise.resolve(); }
 }
@@ -729,7 +729,7 @@ function sbStorageDelete(path){
   if(!authSession || !path) return Promise.resolve();
   return fetch(SB_URL + '/storage/v1/object/' + PHOTO_BUCKET + '/' + path, {
     method: 'DELETE', headers: sbHeaders(false)
-  }).catch(function(){});
+  }).catch(function(e){ logSwallowed('storageDelete', e); });
 }
 
 function dataUriToBlob(uri){
@@ -765,7 +765,7 @@ function uploadProductPhoto(p){
     save([{ op: 'upsert', table: 'products', row: p, payload: toProductRow(p) }]);
     if(curView === 'pos' || curView === 'products' || curView === 'inventory') renderCurrent();
     return true;
-  }).catch(function(){ return false; })
+  }).catch(function(e){ logSwallowed('photoUpload', e); return false; })
   .then(function(ok){ delete photoUploading[p.id]; return ok; });
 }
 /* Retry every pending photo upload (next app start, next save). Sequential,

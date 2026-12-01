@@ -838,6 +838,7 @@ function signOut(){
      queued work belongs to this shop and must flush after the next
      sign-in. */
   stopFlushTimer();
+  if(typeof stopRealtime === 'function') stopRealtime(); /* Stage 6: the socket dies with the session */
   /* 1.0.23 (LATENT-13): the cart used to survive sign-out — items from
      the previous shop could be rung as a sale against the next shop
      signed in on this device (switchShop already cleared it). */
@@ -868,7 +869,7 @@ function doLogin(){
   const err = document.getElementById('loginError');
   const btn = document.getElementById('loginBtn');
   err.classList.add('hidden');
-  if(!email || !password){ err.textContent = t('common.required'); err.classList.remove('hidden'); return; }
+  if(!email || !password){ err.textContent = t('common.fieldRequired', {field: t(!email ? 'login.email' : 'login.password')}); err.classList.remove('hidden'); return; }
   btn.disabled = true;
   btn.textContent = t('login.signingIn');
   authLogin(email, password).then(function(){

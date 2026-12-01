@@ -42,13 +42,23 @@ function addToCart(pid){
   /* Stage 5b: availability = ledger stock minus this device's pending
      sales (a sale in the outbox has already claimed its stock). */
   const avail = availableStock(p);
-  if(avail <= 0){ toast(t('pos.outOfStock')); return; }
+  if(avail <= 0){ toast(t('pos.outOfStock'), 'error'); return; }
   const line = cart.find(function(l){ return l.productId === pid; });
   const cur = line ? line.qty : 0;
-  if(cur + 1 > avail){ toast(t('pos.inStock', {count: avail})); return; }
+  if(cur + 1 > avail){ toast(t('pos.inStock', {count: avail}), 'error'); return; }
   if(line) line.qty++;
   else cart.push({productId: pid, qty: 1});
   renderCart();
+  bumpFab();
+}
+
+/* Stage 6 (B3): the mobile cart badge bumps 150 ms on a successful add.
+   Disabled under prefers-reduced-motion (D3). */
+function bumpFab(){
+  if(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  const c = document.getElementById('mobileCartCount'); if(!c) return;
+  c.classList.remove('bump'); void c.offsetWidth; c.classList.add('bump');
+  setTimeout(function(){ c.classList.remove('bump'); }, 150);
 }
 
 function setQty(pid, qty){
@@ -195,9 +205,9 @@ function renderCart(){
       const p = prodById(l.productId); if(!p) return '';
       const price = effPrice(p);
       return '<div class="cart-item"><div class="cart-thumb">' + prodTile(p) + '</div><div class="cart-info"><strong>' + esc(p.name) + '</strong><small>' + esc(t('cart.each', {price: money(price)})) + '</small>' +
-        '<span class="stepper"><button type="button" data-dec="' + p.id + '" aria-label="−">−</button>' +
+        '<span class="stepper"><button type="button" data-dec="' + p.id + '" aria-label="' + esc(t('cart.decQty')) + '">−</button>' +
         '<input type="number" value="' + l.qty + '" min="0" max="' + availableStock(p) + '" data-qty="' + p.id + '" aria-label="Qty">' +
-        '<button type="button" data-inc="' + p.id + '" aria-label="+">＋</button></span></div>' +
+        '<button type="button" data-inc="' + p.id + '" aria-label="' + esc(t('cart.incQty')) + '">＋</button></span></div>' +
         '<div class="line-total"><strong>' + money(price * l.qty) + '</strong><button type="button" data-rm="' + p.id + '" aria-label="Remove">✕</button></div></div>';
     }).join('');
   }
@@ -238,6 +248,7 @@ function renderCart(){
    right now; applySaleSummary re-renders it when the flush confirms. */
 let checkoutKey = null;
 let receiptOrderId = null;
+let checkoutTotal = 0; /* Stage 6 (E1): the current Payment-sheet total, so 'E' can set amount = total */
 
 function openCheckout(){
   if(deny('sell')) return;
@@ -249,8 +260,12 @@ function openCheckout(){
   const custOpts = DB.customers.map(function(c){
     return '<option value="' + c.id + '">' + esc(c.name) + (c.phone ? ' · ' + esc(c.phone) : '') + '</option>';
   }).join('');
-  const payBtns = PAY_METHODS.map(function(m, i){
-    return '<button type="button" data-pay="' + esc(m) + '"' + (i === 0 ? ' class="active"' : '') + '><span class="pay-ico">' + (PAY_ICON[m] || '') + '</span><span>' + esc(tPay(m)) + '</span></button>';
+  /* Stage 6 (B1): preselect the last payment method; Cash stays the
+     default when the key is absent. */
+  const lastPay = loadLastPay();
+  let payMethod = PAY_METHODS.indexOf(lastPay) >= 0 ? lastPay : 'Cash';
+  const payBtns = PAY_METHODS.map(function(m){
+    return '<button type="button" data-pay="' + esc(m) + '"' + (m === payMethod ? ' class="active"' : '') + '><span class="pay-ico">' + (PAY_ICON[m] || '') + '</span><span>' + esc(tPay(m)) + '</span></button>';
   }).join('');
   openModal(
     '<header class="co-head"><button class="btn icon-btn" type="button" data-close aria-label="Back">' + BACK_SVG + '</button><h2>' + esc(t('checkout.title')) + '</h2></header>' +
@@ -258,6 +273,7 @@ function openCheckout(){
     '<div class="co-grid"><div class="co-col">' +
     '<div class="field"><span>' + esc(t('checkout.customer')) + '</span><select id="coCustomer">' + custOpts + '</select></div>' +
     '<div class="field"><span>' + esc(t('checkout.orderDiscount')) + '</span><input type="number" id="coDiscount" min="0" step="any" value="0"></div>' +
+    '<div class="disc-chips"><button type="button" data-disc="50">50</button><button type="button" data-disc="100">100</button><button type="button" data-disc="5%">5%</button><button type="button" data-disc="10%">10%</button></div>' +
     '<div class="summary-box"><div><span>' + esc(t('cart.subtotal')) + '</span><strong id="coSub">' + money(tot.subtotal) + '</strong></div>' +
     '<div><span>' + esc(t('checkout.orderDiscount')) + '</span><strong id="coDiscVal">' + money(0) + '</strong></div>' +
     '<div><span>' + esc(t('cart.tax', {rate: DB.settings.taxRate})) + '</span><strong id="coTax">' + money(tot.tax) + '</strong></div>' +
@@ -268,18 +284,20 @@ function openCheckout(){
     '<div class="cash-entry"><b>' + esc(CUR[DB.settings.currency].sym) + '</b><input type="number" id="coReceived" min="0" step="any" inputmode="decimal" placeholder="0"></div></div>' +
     '<div class="keypad">' +
     ['1','2','3','4','5','6','7','8','9','00','0','.'].map(function(k){ return '<button type="button" data-key="' + k + '">' + k + '</button>'; }).join('') +
-    '<button type="button" class="quick-cash" data-key="exact">' + esc(t('checkout.next100')) + '</button>' +
+    '<button type="button" class="quick-cash" data-key="next100">' + esc(t('checkout.next100')) + '</button>' +
+    '<button type="button" class="quick-cash" data-key="exact">' + esc(t('checkout.exact')) + '</button>' +
     '<button type="button" data-key="clear">C</button></div></div>' +
     '</div></div>' +
     '<div class="form-actions split" style="margin-top:12px"><button class="btn" type="button" data-close>' + esc(t('common.cancel')) + '</button>' +
     '<button class="btn primary" type="button" id="coComplete">' + CHECK_SVG + esc(t('checkout.complete')) + '</button></div>'
   );
   document.getElementById('modalBox').classList.add('wide');
-  let payMethod = 'Cash';
+  document.getElementById('coCashBox').classList.toggle('hidden', payMethod !== 'Cash');
   let discount = 0;
   function recalc(){
     discount = Math.max(0, Math.min(tot.subtotal, parseFloat(document.getElementById('coDiscount').value) || 0));
     const t = cartTotals(discount);
+    checkoutTotal = t.total; /* Stage 6 (E1): 'E' sets amount = this total */
     document.getElementById('coDiscVal').textContent = money(t.discount);
     document.getElementById('coTax').textContent = money(t.tax);
     document.getElementById('coTotalBanner').textContent = money(t.total);
@@ -288,6 +306,17 @@ function openCheckout(){
     return { taxable: t.taxable, tax: t.tax, total: t.total, received: recv };
   }
   document.getElementById('coDiscount').addEventListener('input', recalc);
+  /* Stage 6 (B2): discount quick chips — amounts set the discount value,
+     percents compute round2(subtotal × pct / 100). */
+  document.querySelectorAll('[data-disc]').forEach(function(b){
+    b.addEventListener('click', function(){
+      const d = b.dataset.disc;
+      const inp = document.getElementById('coDiscount');
+      if(d.charAt(d.length - 1) === '%') inp.value = String(round2(tot.subtotal * parseFloat(d) / 100));
+      else inp.value = d;
+      recalc();
+    });
+  });
   document.getElementById('coReceived').addEventListener('input', recalc);
   document.querySelectorAll('[data-pay]').forEach(function(b){
     b.addEventListener('click', function(){
@@ -302,10 +331,16 @@ function openCheckout(){
       const inp = document.getElementById('coReceived');
       const k = b.dataset.key;
       if(k === 'clear') inp.value = '';
-      else if(k === 'exact'){
+      else if(k === 'next100'){
+        /* The old "exact" key was really this round-up key (B2 trap):
+           it rounds the total UP to the next 100 (MMK: next 1,000). */
         const r = recalc();
         const step = DB.settings.currency === 'MMK' ? 1000 : 100;
         inp.value = String(Math.ceil(r.total / step) * step);
+      }
+      else if(k === 'exact'){
+        const r = recalc();
+        inp.value = String(r.total);
       }
       else inp.value = (inp.value || '') + k;
       recalc();
@@ -316,10 +351,12 @@ function openCheckout(){
     const btn = document.getElementById('coComplete');
     if(btn.disabled) return; /* double-tap guard (STEP 10): one Confirm = one sale — the server also dedupes by idempotency key, but the button must never send twice */
     const r = recalc();
-    if(payMethod === 'Cash' && r.received < r.total){ toast(t('checkout.notEnough')); return; }
+    if(payMethod === 'Cash' && r.received < r.total){ toast(t('checkout.notEnough'), 'error'); return; }
     btn.disabled = true;
+    const btnOrigHtml = btn.innerHTML;
+    btn.textContent = t('checkout.completing');
     completeSaleRpc(payMethod, document.getElementById('coCustomer').value, discount, r)
-      .finally(function(){ if(btn.isConnected) btn.disabled = false; });
+      .finally(function(){ if(btn.isConnected){ btn.disabled = false; btn.innerHTML = btnOrigHtml; } });
   });
   document.getElementById('coReceived').addEventListener('keydown', function(e){
     if(e.key === 'Enter') document.getElementById('coComplete').click();
@@ -338,6 +375,7 @@ function openCheckout(){
    flush is scheduled right away: on a live connection it usually
    confirms within a second. */
 function completeSaleRpc(payMethod, customerId, discount, r){
+  recordLastPay(payMethod); /* Stage 6 (B1): preselect it next time */
   const mem = loadMembership();
   const cashier = (mem && mem.staffName) || (authSession && authSession.displayName) || 'Admin';
   const tot = cartTotals(discount);
@@ -465,6 +503,16 @@ function receiptHtml(order){
     '<p class="thanks">' + esc(t('receipt.thanks')) + '</p></div>';
 }
 
+/* Stage 6 (ESC/POS prep): the ONE receipt-print path. Browser print
+   today; a USB ESC/POS printer plugs in here later (same order in,
+   printer bytes out) — no other call site prints a receipt. No new UI
+   and no non-working button were added; the real-printer test is still
+   open (see the 1.0.28 build log). */
+function printReceipt(order){
+  document.getElementById('printArea').innerHTML = receiptHtml(order);
+  window.print();
+}
+
 function showReceipt(orderId, justCompleted){
   const order = DB.orders.find(function(o){ return o.id === orderId; });
   if(!order) return;
@@ -479,22 +527,34 @@ function showReceipt(orderId, justCompleted){
     (justCompleted ? '<div class="success-mark">✓</div><h2 style="text-align:center;margin:0 0 14px">' + esc(t('checkout.saleCompleted')) + '</h2>' +
       (pending ? '<div class="pending-banner"><strong>' + esc(t('checkout.pendingSale')) + '</strong><p>' + esc(t('checkout.pendingNotice')) + '</p></div>' : '')
       : '<header><h2>' + esc(t('receipt.title')) + ' · ' + (order.orderNumber ? esc(order.orderNumber) : esc(t('sync.pendingSale'))) + '</h2><button class="btn icon-btn" type="button" data-close>✕</button></header>') +
-    '<div id="receiptView">' + receiptHtml(order) + '</div>' +
+    '<div id="receiptView" tabindex="-1">' + receiptHtml(order) + '</div>' +
     receiptRefundBlock(order) +
     '<div class="receipt-actions">' + receiptRefundButtons(order) + '<button class="btn" type="button" id="rcPrint">🖨 ' + esc(t('receipt.print')) + '</button>' +
     '<button class="btn" type="button" id="rcDrawer">💵 ' + esc(t('drawer.open')) + '</button>' +
     '<button class="btn" type="button" data-close>' + esc(t('common.close')) + '</button>' +
     '<button class="btn primary" type="button" id="rcNew">' + esc(t('receipt.newSale')) + '</button></div>'
   );
-  document.getElementById('rcPrint').addEventListener('click', function(){
-    document.getElementById('printArea').innerHTML = receiptHtml(order);
-    window.print();
-  });
+  document.getElementById('rcPrint').addEventListener('click', function(){ printReceipt(order); });
   document.getElementById('rcDrawer').addEventListener('click', openDrawerManual);
   document.getElementById('rcNew').addEventListener('click', function(){
     closeModal(); goView('pos');
+    /* Stage 6 (B5): the next sale's search is focused (desktop only —
+       same phone guard as closeModal). */
+    if(window.innerWidth >= 768){ const ps = document.getElementById('posSearch'); if(ps) ps.focus(); }
   });
   bindReceiptRefundButtons(order);
+  /* Stage 6 (D-1): move focus INTO the receipt. completeSaleRpc closes
+     the checkout with closeModal, whose B5 focus return puts focus in
+     #posSearch behind the receipt modal — and the E1 handler's typing
+     guard then blocks N/P. The focus target is #receiptView itself
+     (tabindex=-1), NOT the #rcNew button: focusing a button
+     synchronously inside an Enter keydown (the checkout Enter flow)
+     makes the Enter's default action click that button — the receipt
+     opened and #rcNew's own handler closed it again within ~20 ms
+     (proven by click-spy probe /tmp/probe-fix-d1.js). A div has no
+     activation behaviour, so the Enter default action is a no-op.
+     Desktop only, same guard as closeModal/B5. */
+  if(window.innerWidth >= 768){ const rv = document.getElementById('receiptView'); if(rv) rv.focus(); }
 }
 
 /* ================= modal helpers ================= */

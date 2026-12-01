@@ -154,6 +154,7 @@
         </div>
       </div>
       <div class="searchbar"><span aria-hidden="true">🔍</span><input type="search" id="posSearch" data-tp="pos.search" placeholder="Search products, SKU, barcode, or category" autocomplete="off"><button class="btn" type="button" id="posScanBtn" style="flex:none">📷 <span data-t="scan.button">Scan</span></button></div>
+      <p class="shortcuts-hint" data-t="shortcuts.hint">Press / to search, Ctrl+Enter to pay</p>
       <div class="category-row" id="posCategories"></div>
       <div class="product-grid" id="productGrid"></div>
       <div class="pager-dots hidden" id="posPagerDots"></div>
@@ -414,6 +415,8 @@
         <button class="btn" type="button" id="resetDemoBtn">↺ <span data-t="settings.resetDemo">Restore demo data</span></button>
       </div>
       <p class="muted hidden" id="backupMsg" style="margin-top:10px"></p>
+      <p class="muted hidden" id="lastBackupLine" style="margin-top:10px"></p>
+      <p class="muted hidden" id="backupReminderLine" style="margin-top:6px"></p>
       <input type="file" id="restoreFileInput" accept=".json,application/json" class="hidden">
     </div>
     <div class="panel">
@@ -430,11 +433,11 @@
     </div>
     <div class="panel">
       <div class="panel-head"><div><h2 data-t="settings.sync">Cloud sync</h2></div></div>
-      <p class="muted" id="syncStatus">—</p>
+      <p class="muted" id="syncStatus" aria-live="polite">—</p>
       <p class="muted" id="syncErrorDetail" style="word-break:break-word" hidden></p>
       <p class="muted" id="syncLastSync">—</p>
       <p class="muted"><span id="syncPendingCount">—</span> · <span data-t="sync.failedLogTitle">Failed syncs</span>: <span id="syncFailedCount">0</span></p>
-      <div class="row" style="margin-top:12px"><button class="btn" type="button" id="syncNowBtn" data-t="settings.syncNow">Sync now</button><button class="btn hidden" type="button" id="viewFailedBtn" data-t="sync.viewFailed">View failed syncs</button></div>
+      <div class="row" style="margin-top:12px"><button class="btn" type="button" id="syncNowBtn" data-t="settings.syncNow">Sync now</button><button class="btn" type="button" id="redownloadBtn" data-t="sync.redownload">Re-download all data</button><button class="btn hidden" type="button" id="viewFailedBtn" data-t="sync.viewFailed">View failed syncs</button></div>
       <div class="row between" style="margin-top:14px">
         <span class="muted" id="signedInAs">—</span>
         <button class="btn" type="button" id="signOutBtn">🚪 <span data-t="login.signOut">Sign out</span></button>
@@ -451,6 +454,14 @@
       <div class="panel-head"><div><h2 data-t="settings.about">About</h2></div></div>
       <div class="row between"><span data-t="settings.version">Version</span><span class="muted" id="setVersion"></span></div>
       <div class="row" style="justify-content:flex-end"><button class="btn" type="button" id="checkUpdateBtn" data-t="settings.checkUpdate">Check for update</button></div>
+      <div style="margin-top:14px;border-top:1px solid var(--border);padding-top:12px">
+        <h3 style="margin:0 0 8px;font-size:14px" data-t="shortcuts.title">Keyboard shortcuts</h3>
+        <p class="muted shortcuts-line" data-t="shortcuts.search">/ — Focus search</p>
+        <p class="muted shortcuts-line" data-t="shortcuts.pay">Ctrl+Enter — Open Payment</p>
+        <p class="muted shortcuts-line" data-t="shortcuts.exact">E — Exact amount (Cash)</p>
+        <p class="muted shortcuts-line" data-t="shortcuts.newSale">N — New sale from receipt</p>
+        <p class="muted shortcuts-line" data-t="shortcuts.print">P — Print receipt</p>
+      </div>
     </div>
     <div class="row" style="justify-content:flex-end"><button class="btn primary" type="button" id="saveSettingsBtn" style="min-width:170px" data-t="settings.save">Save settings</button></div>
   </section>
@@ -497,7 +508,7 @@
   </div>
 </div>
 
-<div class="toast hidden" id="toast"></div>
+<div class="toast hidden" id="toast" role="status"></div>
 <div id="printArea"></div>
 
 <script src="app.js"></script>

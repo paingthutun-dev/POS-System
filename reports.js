@@ -457,7 +457,7 @@ function renderDashboardFromReport(d){
   document.getElementById('lowStockList').innerHTML = low.length ? low.map(function(p){
     const st = dashNum(p.stock);
     return '<div><div><strong>' + esc(p.name || '') + '</strong><small>' + esc(p.sku || '') + '</small></div><span class="badge ' + (st === 0 ? 'bad' : 'warn') + '">' + t('dashboard.left', {count: st}) + '</span></div>';
-  }).join('') : '<div class="empty"><p>✓</p></div>';
+  }).join('') : '<div class="empty"><h3>' + esc(t('dashboard.stockOk')) + '</h3><p>' + esc(t('dashboard.stockOkDetail')) + '</p></div>';
   const sv = document.getElementById('lowStockValue');
   if(sv) sv.textContent = (d.stock_value != null) ? (t('dashboard.stockValue') + ': ' + money(dashNum(d.stock_value)) + ' (' + dashNum(d.stock_units) + ')') : '';
   renderRecentSales();
@@ -530,7 +530,7 @@ function renderDashboardLocal(){
   document.getElementById('lowStockList').innerHTML = low.length ? low.slice(0, 6).map(function(p){
     const avail = availableStock(p);
     return '<div><div><strong>' + esc(p.name) + '</strong><small>' + esc(p.sku) + '</small></div><span class="badge ' + (avail === 0 ? 'bad' : 'warn') + '">' + t('dashboard.left', {count: avail}) + '</span></div>';
-  }).join('') : '<div class="empty"><p>✓</p></div>';
+  }).join('') : '<div class="empty"><h3>' + esc(t('dashboard.stockOk')) + '</h3><p>' + esc(t('dashboard.stockOkDetail')) + '</p></div>';
   const sv = document.getElementById('lowStockValue');
   if(sv) sv.textContent = '';
   renderRecentSales();
@@ -566,7 +566,9 @@ function renderOrders(){
       '<div class="grow"><strong>' + (o.orderNumber ? esc(o.orderNumber) : esc(t('sync.pendingSale'))) + '</strong><small>' + fmtDate(o.createdAt) + ' · ' + esc(cust ? cust.name : t('common.walkIn')) + ' · ' + esc(tPay(o.paymentMethod)) + '</small></div>' +
       '<span class="badge ' + badge + '">' + esc(tStatus(o.status)) + '</span>' +
       '<div class="amt">' + money(netOrderTotal(o)) + (o.status === 'PartiallyRefunded' ? '<br><small><s>' + money(o.total) + '</s></small>' : '') + '</div></button>';
-  }).join('') : '<div class="empty"><h3>' + esc(t('orders.noOrders')) + '</h3></div>';
+  }).join('') : '<div class="empty"><h3>' + esc(t('orders.noOrders')) + '</h3><button class="btn primary" type="button" id="emptyNewSale">' + esc(t('orders.emptyAction')) + '</button></div>';
+  const ens = document.getElementById('emptyNewSale');
+  if(ens) ens.addEventListener('click', function(){ goView('pos'); });
   document.querySelectorAll('[data-order]').forEach(function(b){
     b.addEventListener('click', function(){ showReceipt(b.dataset.order, false); });
   });
@@ -579,23 +581,34 @@ function renderExpenses(){
   const total = month.reduce(function(s,e){ return s + e.amount; }, 0);
   document.getElementById('expensesDetail').textContent = t('expenses.detail', {amount: money(total)});
   const list = DB.expenses.slice().sort(function(a,b){ return b.date - a.date; });
-  document.getElementById('expenseList').innerHTML = list.map(function(e){
+  const expEl = document.getElementById('expenseList');
+  if(!list.length){
+    expEl.innerHTML = '<div class="empty"><h3>' + esc(t('expenses.empty')) + '</h3><p>' + esc(t('expenses.emptyDetail')) + '</p><button class="btn primary" type="button" id="emptyAddExpense">' + esc(t('expenses.addFirst')) + '</button></div>';
+    const eb = document.getElementById('emptyAddExpense');
+    if(eb) eb.addEventListener('click', function(){ openExpenseForm(); });
+  } else {
+  expEl.innerHTML = list.map(function(e){
     return '<div class="list-row"><div class="avatar" style="border-radius:8px;background:#fdf0d3;color:var(--warn)">💸</div>' +
       '<div class="grow"><strong>' + esc(e.name) + '</strong><small>' + esc(tExpCat(e.category)) + ' · ' + fmtDay(e.date) + (e.note ? ' · ' + esc(e.note) : '') + '</small></div>' +
       '<div class="amt">' + money(e.amount) + '</div>' +
       (can('expenses_manage') ? '<button class="btn icon-btn" type="button" data-del-expense="' + e.id + '" aria-label="Delete">✕</button>' : '') + '</div>';
   }).join('');
+  }
   document.querySelectorAll('[data-del-expense]').forEach(function(b){
     b.addEventListener('click', function(){
       if(deny('expenses_manage')) return;
-      if(!confirm(t('common.confirmDelete'))) return;
-      /* Stage 5d: capture the row BEFORE it is filtered out. */
       const deletedExp = DB.expenses.find(function(x){ return x.id === b.dataset.delExpense; });
-      const deletedSnap = deletedExp ? Object.assign({}, deletedExp) : null;
-      DB.expenses = DB.expenses.filter(function(x){ return x.id !== b.dataset.delExpense; });
-      save([{ op: 'delete', table: 'expenses', rowId: b.dataset.delExpense }]);
-      logAudit('expense.deleted', 'expenses', b.dataset.delExpense, deletedSnap, null, null);
-      renderExpenses(); toast(t('expenses.deleted'));
+      openConfirmSheet({ title: t('confirm.deleteExpense'),
+        body: t('confirm.deleteExpenseBody', {name: deletedExp ? deletedExp.name : '', amount: deletedExp ? money(deletedExp.amount) : ''}),
+        onConfirm: function(){
+          /* Stage 5d: capture the row BEFORE it is filtered out. */
+          const deletedSnap = deletedExp ? Object.assign({}, deletedExp) : null;
+          DB.expenses = DB.expenses.filter(function(x){ return x.id !== b.dataset.delExpense; });
+          save([{ op: 'delete', table: 'expenses', rowId: b.dataset.delExpense }]);
+          logAudit('expense.deleted', 'expenses', b.dataset.delExpense, deletedSnap, null, null);
+          renderExpenses(); toast(t('expenses.deleted'));
+        }
+      });
     });
   });
 }
@@ -618,9 +631,15 @@ function openExpenseForm(){
     '<button class="btn primary" type="button" id="efSave">' + esc(t('expenses.save')) + '</button></div>'
   );
   document.getElementById('efSave').addEventListener('click', function(){
+    const saveBtn = document.getElementById('efSave');
+    busyBtn(saveBtn, true, '…');
+    clearFieldError('efName'); clearFieldError('efAmount');
     const name = document.getElementById('efName').value.trim();
     const amount = parseFloat(document.getElementById('efAmount').value);
-    if(!name || !(amount > 0)){ toast(t('common.required')); return; }
+    let firstBad = null;
+    if(!name){ markFieldRequired('efName', t('expenses.name')); firstBad = firstBad || document.getElementById('efName'); }
+    if(!(amount > 0)){ markFieldRequired('efAmount', t('common.amount')); firstBad = firstBad || document.getElementById('efAmount'); }
+    if(firstBad){ busyBtn(saveBtn, false); firstBad.focus(); return; }
     const dv = document.getElementById('efDate').value;
     const newExp = {
       id: uid('e'), name: name, category: document.getElementById('efCat').value,
@@ -632,7 +651,7 @@ function openExpenseForm(){
     save([{ op: 'upsert', table: 'expenses', row: newExp, payload: toExpenseRow(newExp) }]);
     /* Stage 5d: expense.created with the full new row. */
     logAudit('expense.created', 'expenses', newExp.id, null, Object.assign({}, newExp), null);
-    closeModal(); renderExpenses(); toast(t('expenses.recorded'));
+    closeModal(); renderExpenses(); flashSavedRow('expenseList', 'data-del-expense', newExp.id);
   });
 }
 

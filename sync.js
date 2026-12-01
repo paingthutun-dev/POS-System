@@ -107,7 +107,7 @@ function logSyncEvent(entry, status, error){
       if(n <= 200) return;
       return idb.table('sync_log').orderBy('id').limit(n - 200).delete();
     });
-  }).catch(function(){});
+  }).catch(function(e){ logSwallowed('syncLog', e); });
 }
 
 /* ================= flush scheduling ================= */
@@ -411,7 +411,7 @@ function markRowSynced(table, rowId, updatedAt){
       const row = rows[0]; if(!row) return;
       row._dirty = 0; if(updatedAt) row._base_updated_at = updatedAt;
       return idb.table('app_settings').put(row);
-    }).catch(function(){});
+    }).catch(function(e){ logSwallowed('markRowSynced', e); });
     return;
   }
   const arr = DB ? DB[meta.arr] : null;
@@ -421,7 +421,7 @@ function markRowSynced(table, rowId, updatedAt){
     if(!stored) return;
     stored._dirty = 0; if(updatedAt) stored._base_updated_at = updatedAt;
     return idb.table(table).put(stored);
-  }).catch(function(){});
+  }).catch(function(e){ logSwallowed('markRowSynced', e); });
 }
 
 /* ================= blocked (suspended member) ================= */
@@ -669,7 +669,7 @@ function checkTableCount(table, receivedTotal){
   if(receivedTotal === null) return Promise.resolve(true);
   return sbRpc('sync_table_count', { p_shop_id: activeShopId, p_table: table }).then(function(n){
     return Number(n) === receivedTotal;
-  }).catch(function(){ return true; });
+  }).catch(function(e){ logSwallowed('tableCount', e); return true; });
 }
 
 /* Tombstones, keyset on (deleted_at, id), 500/page + count guard.
@@ -743,17 +743,17 @@ function rowsEqual(serverRow, localRow){
 function preserveConflict(table, localRow, serverUpdatedAt){
   const copy = JSON.parse(JSON.stringify(localRow));
   delete copy._dirty; delete copy._base_updated_at;
-  idb.table('conflicts').add({ table: table, row_id: String(localRow.id), row: copy, server_updated_at: serverUpdatedAt || null, created_at: Date.now() }).catch(function(){});
+  idb.table('conflicts').add({ table: table, row_id: String(localRow.id), row: copy, server_updated_at: serverUpdatedAt || null, created_at: Date.now() }).catch(function(e){ logSwallowed('conflictPreserve', e); });
   logSyncEvent({ op: 'upsert', table: table, row_id: localRow.id }, 'conflict', 'server version kept; local version preserved');
   idb.table('outbox').where('status').equals('pending').toArray().then(function(entries){
     (entries || []).forEach(function(e){
       if(e.op === 'upsert' && e.table === table && String(e.row_id) === String(localRow.id)){
         e.status = 'failed';
         e.last_error = 'conflict: server version kept';
-        idb.table('outbox').put(e).catch(function(){});
+        idb.table('outbox').put(e).catch(function(e2){ logSwallowed('conflictOutbox', e2); });
       }
     });
-  }).catch(function(){});
+  }).catch(function(e){ logSwallowed('preserveConflict', e); });
 }
 
 /* Merge one table's server rows into the local mirror.
@@ -806,6 +806,34 @@ function mergeTable(table, serverRows, tombstoned, opts){
       incoming.push(row);
       incomingIds[String(row.id)] = true;
     });
+    const isFull = !!opts.full;
+    if(!isFull && opts.hasCursor){
+      /* Stage 6 (orders-empty bug): DELTA pull — UPSERT only. A delta
+         pull returns only rows changed since the cursor, so replacing
+         the local array with it would wipe every row the pull did not
+         return — a quiet delta pull (0 changed rows) emptied DB.orders
+         on Paing's phone while the server held 25. Pending/Failed
+         locals survive unless the server row supersedes them (a Pending
+         order that completed on the server arrives Completed and
+         replaces the Pending local row). Tombstoned rows were already
+         removed by applyTombstones before the merge. */
+      const byId = {};
+      arr.forEach(function(r){ byId[String(r.id)] = r; });
+      const puts = [];
+      incoming.forEach(function(row){
+        const local = byId[String(row.id)];
+        if(!local){ arr.push(row); puts.push(row); }
+        else { Object.assign(local, row); local._base_updated_at = row._base_updated_at; local._dirty = 0; puts.push(local); }
+      });
+      DB[meta.arr] = arr;
+      return puts.length ? idb.table(table).bulkPut(puts) : Promise.resolve();
+    }
+    /* Full pull — or a delta with no stored cursor, which fetched the
+       whole table (pullTable with a null cursor has no updated_at
+       filter), so the rows ARE the table and REPLACE is correct.
+       Guard: a delta without a cursor that returns 0 rows means the
+       server table is genuinely empty; a delta WITH a cursor never
+       reaches this path. */
     /* Local-only work the server has never seen survives the replace. */
     const preserved = arr.filter(function(r){
       if(table === 'orders') return r.status === 'Pending' || r.status === 'Failed';
@@ -901,13 +929,23 @@ function applyTombstones(tombRows){
 
 /* The pull: tombstones first, then tables in dependency order. Delta
    pulls start each table's cursor at the last sync; a stale device
-   (>90 days, or never synced) does a full pull and rebuilds. The pull
-   MERGES — it never replaces the local database. Resolves true when
-   every table pulled clean, false when any table failed (the merge for
-   the tables that did pull still stands; last_sync_at is not advanced).
-   A suspended member's pull returns RLS-empty rows: server-owned
-   replaces and the stale drop-absent are skipped unless the membership
-   is active, so an empty pull can never wipe local data. */
+   (>90 days, or never synced) does a full pull and rebuilds. Catalog
+   tables are MERGED (upsert). Server-owned tables (orders,
+   inventory_movements, refunds, refund_items) are REPLACED on a FULL
+   pull and UPSERTED on a delta pull: a delta pull returns only changed
+   rows, so replacing the local array with it would wipe every row the
+   pull did not return (a quiet delta pull emptied DB.orders in 1.0.27
+   while the server held 25). Resolves true when every table pulled
+   clean, false when any table failed (the merge for the tables that
+   did pull still stands; last_sync_at is not advanced). A suspended
+   member's pull returns RLS-empty rows: server-owned replaces and the
+   stale drop-absent are skipped unless the membership is active, so an
+   empty pull can never wipe local data. On a full pull that comes back
+   incomplete (count guard or truncated pages) the server-owned replace
+   is skipped entirely — the next pull runs full again and re-fetches.
+   The catalog stale drop-absent is likewise skipped on an incomplete
+   pull: mergeOpts.stale is computed after the pull resolves (complete
+   only), so a partial fetch can never drop local catalog rows. */
 function pullAll(opts){
   opts = opts || {};
   if(!USE_IDB || !authSession) return Promise.resolve(false);
@@ -961,9 +999,32 @@ function pullAll(opts){
                       /* Server-owned replace + stale drop-absent need a
                          live membership: an RLS-empty pull (suspended)
                          must never look like an empty shop. */
-                      const mergeOpts = { stale: stale && memberOk };
+                      /* Stage 6 follow-up (catalog stale drop-absent):
+                         the drop-absent must only run on a COMPLETE
+                         full pull — the effective stale flag is computed
+                         AFTER the pull resolves, not before it. On an
+                         incomplete pull the partial fetch is not the
+                         table, so local catalog rows absent from it
+                         must not be dropped; the next pull runs full
+                         again (last_sync_at is set to 0 below) and
+                         re-fetches. */
+                      const pullComplete = !res.incomplete && countOk;
+                      const effectiveStale = stale && memberOk && pullComplete;
+                      if(stale && memberOk && !pullComplete){
+                        logSyncEvent({ op: 'pull', table: table }, 'incomplete', 'stale drop-absent skipped: incomplete pull (received ' + res.rows.length + ' of ' + res.total + ')');
+                      }
+                      const mergeOpts = { stale: effectiveStale, full: full, hasCursor: !!cur };
                       if(SERVER_OWNED_ARR[table] && !memberOk && !res.rows.length){
                         /* Skip the replace entirely — keep local rows. */
+                        return okSoFar;
+                      }
+                      if(SERVER_OWNED_ARR[table] && full && (res.incomplete || !countOk)){
+                        /* Stage 6 (orders-empty bug): a full pull that
+                           did not bring the whole table must not
+                           replace local rows — the rows will be
+                           re-fetched when the next pull runs full again
+                           (last_sync_at is set to 0 below). Skip the
+                           merge AND the cursor store. */
                         return okSoFar;
                       }
                       return mergeTable(table, res.rows, tombstoned, mergeOpts).then(function(){
@@ -1097,6 +1158,7 @@ function computeStatus(){
 }
 function syncStatusText(state){
   if(state === 'syncing') return t('sync.syncing');
+  if(state === 'redownloading') return t('sync.redownloading');
   if(state === 'ok') return t('sync.synced', { time: syncTime() });
   if(state === 'offline') return t('sync.offline');
   if(state === 'pending') return t('sync.pending', { n: syncCounts.pending });
@@ -1387,12 +1449,45 @@ function deleteMigrationBackupIfSynced(pulled, flushed){
   if(!pulled || !flushed) return;
   try{
     if(localStorage.getItem(KEY + '.bak')) localStorage.removeItem(KEY + '.bak');
-  }catch(e){}
+  }catch(e){ logSwallowed('migrationBackupDelete', e); }
+}
+
+/* Stage 6 (C1): skeleton rows on the first load only — while the first
+   pull runs and the local lists are still empty, the POS grid and the
+   Products / Orders lists show placeholders instead of a blank screen.
+   They are replaced when the pull settles (success or failure) and by a
+   20 s safety timer, so they can never spin forever. */
+let firstPullDone = false, firstPullSkeletons = false, firstPullSkeletonTimer = null;
+function showFirstLoadSkeletons(){
+  if(firstPullDone || !DB) return;
+  const sk = function(n){
+    let h = '';
+    for(let i = 0; i < n; i++) h += '<div class="skeleton-row" aria-hidden="true"><div class="skeleton"></div><div class="skeleton"></div></div>';
+    return h;
+  };
+  let shown = false;
+  const grid = document.getElementById('productGrid');
+  if(grid && !DB.products.length){ grid.innerHTML = sk(6); shown = true; }
+  const pl = document.getElementById('productList');
+  if(pl && !DB.products.length){ pl.innerHTML = sk(5); shown = true; }
+  const ol = document.getElementById('orderList');
+  if(ol && !DB.orders.length){ ol.innerHTML = sk(5); shown = true; }
+  if(!shown) return;
+  firstPullSkeletons = true;
+  firstPullSkeletonTimer = setTimeout(hideFirstLoadSkeletons, 20000);
+}
+function hideFirstLoadSkeletons(){
+  if(!firstPullSkeletons) return;
+  firstPullSkeletons = false;
+  firstPullDone = true;
+  if(firstPullSkeletonTimer){ clearTimeout(firstPullSkeletonTimer); firstPullSkeletonTimer = null; }
+  renderCurrent();
 }
 
 function initialSync(){
   if(!authSession) return;
   setSyncStatus('syncing');
+  showFirstLoadSkeletons();
   /* A different shop on this device discards the old shop's local data
      (with a JSON safety copy of its pending outbox first). */
   discardForeignLocal().then(function(foreign){
@@ -1427,31 +1522,42 @@ function initialSync(){
       if(pulled) setSyncStatus(computeStatus());
       applyLang();
       retryPendingPhotos();
+      hideFirstLoadSkeletons();
+      startRealtime();
       return updateSyncCounts();
     });
   }).catch(function(){
     /* 1.0.23 (D9): see above — computeStatus(), not a forced 'offline'. */
     setSyncStatus(computeStatus());
+    hideFirstLoadSkeletons();
     retryPendingPhotos();
   });
 }
 
 /* Manual "Sync now" (Settings → Cloud sync, 1.0.14): retry the sync on
    demand instead of waiting for the next change. Order matters — FLUSH
-   local changes first, then PULL. The pull merges (it never replaces
-   local data), so a failed flush no longer has to skip it. A stale
-   token is refreshed first; if the refresh fails the session is dead
-   and the user must sign in again. */
-function manualSync(){
+   local changes first, then PULL. The pull upserts catalog tables and
+   replaces server-owned tables only on a full pull — a delta pull
+   upserts them, because replacing with a delta would wipe rows the
+   pull did not return (Stage 6 orders-empty bug) — so a failed flush
+   no longer has to skip it. A stale token is refreshed first; if the
+   refresh fails the session is dead and the user must sign in again.
+   opts.full runs a full pull instead of a delta (the "Re-download all
+   data" recovery path, redownloadAll below). */
+function manualSync(opts){
+  opts = opts || {};
   if(manualSyncing) return;
   if(!authSession){ toast(t('login.pwSessionExpired')); return; }
   manualSyncing = true;
   const btn = document.getElementById('syncNowBtn');
+  const redownloadBtn = document.getElementById('redownloadBtn');
   if(btn) btn.disabled = true;
-  setSyncStatus('syncing');
+  if(redownloadBtn) redownloadBtn.disabled = true;
+  setSyncStatus(opts.full ? 'redownloading' : 'syncing');
   const done = function(){
     manualSyncing = false;
     if(btn) btn.disabled = false;
+    if(redownloadBtn) redownloadBtn.disabled = false;
   };
   const go = function(){
     /* A reactivated member's blocked entries resume here too — not only
@@ -1466,7 +1572,7 @@ function manualSync(){
         return flushOutbox({ pullAfter: false });
       });
     }).then(function(){
-      return pullAll();
+      return pullAll(opts.full ? { full: true } : undefined);
     }).then(function(){
       /* 1.0.23 (D9): computeStatus() says 'offline' when offline and
          'incomplete' when the pull threw — forcing 'offline'/'failed'
@@ -1475,6 +1581,7 @@ function manualSync(){
       applyLang();
       retryPendingPhotos();
       updateSyncCounts();
+      startRealtime();
       done();
     }).catch(function(){ setSyncStatus(computeStatus()); done(); });
   };
@@ -1497,18 +1604,32 @@ function manualSync(){
   }
 }
 
+/* Stage 6 (orders-empty bug): "Re-download all data" (Settings → Cloud
+   sync) — the recovery path for a phone whose local mirror is empty or
+   stale. Reuses the manualSync flow: flush local changes FIRST, then a
+   FULL pull (pullAll({full:true})). A full pull replaces server-owned
+   tables with full rows (correct) and upserts catalog rows (correct,
+   no drop-absent — `stale` is false on a manual full pull). No need to
+   clear stored cursors first: a full pull passes null as startCursor
+   and stores the new cursor after the merge. Progress is honest via
+   setSyncStatus: Downloading… → Synced • time, or the error state. */
+function redownloadAll(){
+  manualSync({ full: true });
+}
+
 /* ================= online / pagehide ================= */
 /* The flush runs on open (after the pull), on `online`, on change
    (debounced 800 ms) and on manual Sync now — plus a 60-second timer
    while any entry is pending and the device is online. */
 window.addEventListener('online', function(){
   if(USE_IDB && authSession) flushOutbox();
+  startRealtime();
 });
 setInterval(function(){
   if(!USE_IDB || !authSession || !navigator.onLine) return;
   idb.table('outbox').where('status').equals('pending').count().then(function(n){
     if(n > 0) flushOutbox();
-  }).catch(function(){});
+  }).catch(function(e){ logSwallowed('timerFlush', e); });
 }, 60000);
 /* Closing the app: one best-effort keepalive attempt for the next
    pending entry. One entry only — there is no batch endpoint and a full
@@ -1528,6 +1649,127 @@ window.addEventListener('pagehide', function(){
       req = { url: SB_URL + '/rest/v1/rpc/sync_delete', body: JSON.stringify({ p_shop_id: activeShopId, p_branch_id: activeBranchId, p_table: e.table, p_row_id: String(e.row_id) }) };
     }
     if(!req) return;
-    try{ fetch(req.url, { method: 'POST', headers: sbHeaders(true), body: req.body, keepalive: true }).catch(function(){}); }catch(err){}
-  }).catch(function(){});
+    try{ fetch(req.url, { method: 'POST', headers: sbHeaders(true), body: req.body, keepalive: true }).catch(function(e){ logSwallowed('pagehideFlush', e); }); }catch(err){ logSwallowed('pagehideFlush', err); }
+  }).catch(function(e){ logSwallowed('pagehideOutbox', e); });
 });
+
+/* ================= Stage 6 — Realtime (hand-rolled WebSocket) ================= */
+/* No new dependency and no supabase-js client (the app talks raw REST):
+   a plain WebSocket to wss://<ref>.supabase.co/realtime/v1/websocket
+   with the same token sbHeaders() uses (authSession.access_token as
+   access_token + the anon key as apikey). It subscribes to
+   postgres_changes on public.orders, public.inventory_movements and
+   public.products — no column filter (none was verified to exist); RLS
+   honours the JWT, so a device only ever hears about its own shop.
+   On a change it triggers a targeted delta pull (pullAll), never a
+   direct local write, so it can never fight the 5b sync engine. After
+   the pull the open view re-renders (live dashboard refresh via
+   onSyncCompleted) and a product that just crossed its minimum toasts.
+   Heartbeat: a phoenix heartbeat every 30 s; if no frame at all arrives
+   for 60 s the watchdog re-pulls. Reconnect uses backoff (1 s → 30 s
+   cap). Runs only while online + signed in; never blocks the UI; socket
+   errors are logged, never swallowed. */
+let rtSocket = null, rtRef = 0, rtJoined = false, rtLastEventAt = 0,
+    rtHeartbeatTimer = null, rtWatchdogTimer = null, rtReconnectTimer = null,
+    rtReconnectDelay = 1000, rtPullTimer = null, rtLowIds = null, rtLowIdsPending = false;
+
+function realtimeShouldRun(){ return !!(navigator.onLine && authSession && activeShopId && typeof WebSocket !== 'undefined'); }
+function realtimeUrl(){
+  return 'wss://' + SB_URL.replace(/^https:\/\//, '') + '/realtime/v1/websocket?apikey=' + SB_KEY + '&vsn=1.0.0';
+}
+function realtimeSend(msg){
+  if(rtSocket && rtSocket.readyState === 1){
+    try{ rtSocket.send(JSON.stringify(msg)); }catch(e){ logSwallowed('realtimeSend', e); }
+  }
+}
+function realtimeJoin(table){
+  rtRef += 1;
+  realtimeSend({ topic: 'realtime:public:' + table, event: 'phx_join', ref: String(rtRef),
+    payload: { config: { postgres_changes: [{ event: '*', schema: 'public', table: table }] }, access_token: authSession.access_token } });
+}
+function realtimeLowSet(){
+  const s = {};
+  (DB.products || []).forEach(function(p){ if(p.active && availableStock(p) <= effMinStock(p)) s[p.id] = true; });
+  return s;
+}
+/* One delta pull per burst of change events (2 s debounce), then a
+   re-render + live dashboard refresh + low-stock crossing toast. */
+function realtimeTriggerPull(){
+  if(rtPullTimer) return;
+  /* Stage 6 fix (found by the builder self-test): the low-stock snapshot
+     must be taken when the change event ARRIVES, not when the debounced
+     pull starts 2 s later. Any other pull in between (post-flush pull,
+     watchdog pull, scheduled pull) can merge the crossing row first, and
+     a snapshot taken after that merge sees the product already low — so
+     the crossing toast never fires. The snapshot is kept (rtLowIdsPending)
+     until a pull actually compares against it, so a skipped/failed pull
+     does not lose the crossing. */
+  if(!rtLowIdsPending){ rtLowIds = realtimeLowSet(); rtLowIdsPending = true; }
+  rtPullTimer = setTimeout(function(){
+    rtPullTimer = null;
+    if(!realtimeShouldRun()) return;
+    pullAll({ delta: true }).then(function(){
+      const now = realtimeLowSet();
+      Object.keys(now).forEach(function(id){
+        if(!rtLowIds || !rtLowIds[id]){
+          const p = prodById(id);
+          if(p) toast(t('realtime.lowStock', {name: p.name, count: availableStock(p)}));
+        }
+      });
+      rtLowIds = now; rtLowIdsPending = false;
+      renderCurrent();
+      if(typeof onSyncCompleted === 'function'){ try{ onSyncCompleted(); }catch(e){ logSwallowed('realtimeSyncCompleted', e); } }
+    }).catch(function(e){ logSwallowed('realtimePull', e); });
+  }, 2000);
+}
+function realtimeStopTimers(){
+  [rtHeartbeatTimer, rtWatchdogTimer, rtReconnectTimer].forEach(function(tm){ if(tm){ clearInterval(tm); clearTimeout(tm); } });
+  rtHeartbeatTimer = null; rtWatchdogTimer = null; rtReconnectTimer = null;
+}
+function realtimeScheduleReconnect(){
+  if(rtReconnectTimer || !realtimeShouldRun()) return;
+  const delay = rtReconnectDelay;
+  rtReconnectDelay = Math.min(rtReconnectDelay * 2, 30000);
+  rtReconnectTimer = setTimeout(function(){ rtReconnectTimer = null; realtimeConnect(); }, delay);
+}
+function realtimeConnect(){
+  if(rtSocket || !realtimeShouldRun()) return;
+  let ws;
+  try{ ws = new WebSocket(realtimeUrl()); }catch(e){ logSwallowed('realtimeConnect', e); realtimeScheduleReconnect(); return; }
+  rtSocket = ws;
+  ws.onopen = function(){
+    rtLastEventAt = Date.now();
+    ['orders', 'inventory_movements', 'products'].forEach(realtimeJoin);
+    rtHeartbeatTimer = setInterval(function(){
+      rtRef += 1;
+      realtimeSend({ topic: 'phoenix', event: 'heartbeat', payload: {}, ref: String(rtRef) });
+    }, 30000);
+    rtWatchdogTimer = setInterval(function(){
+      if(Date.now() - rtLastEventAt > 60000){ rtLastEventAt = Date.now(); realtimeTriggerPull(); }
+    }, 15000);
+  };
+  ws.onmessage = function(ev){
+    rtLastEventAt = Date.now();
+    let msg = null;
+    try{ msg = JSON.parse(ev.data); }catch(e){ logSwallowed('realtimeMsg', e); return; }
+    if(msg.event === 'phx_reply' && msg.payload && msg.payload.status === 'ok'){ rtJoined = true; rtReconnectDelay = 1000; }
+    else if(msg.event === 'phx_reply' && msg.payload && msg.payload.status === 'error'){ logSwallowed('realtimeJoin', new Error('join rejected: ' + (msg.topic || ''))); }
+    else if(msg.event === 'postgres_changes'){ realtimeTriggerPull(); }
+  };
+  ws.onerror = function(){ logSwallowed('realtimeSocket', new Error('websocket error')); };
+  ws.onclose = function(){
+    realtimeStopTimers();
+    rtSocket = null; rtJoined = false;
+    realtimeScheduleReconnect();
+  };
+}
+function startRealtime(){
+  if(rtSocket) return;
+  if(!realtimeShouldRun()) return;
+  realtimeConnect();
+}
+function stopRealtime(){
+  realtimeStopTimers();
+  if(rtSocket){ try{ rtSocket.close(); }catch(e){ logSwallowed('realtimeClose', e); } rtSocket = null; }
+  rtJoined = false;
+}

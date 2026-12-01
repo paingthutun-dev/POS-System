@@ -56,16 +56,16 @@ function drawerOpenDevice(device){
 }
 
 function drawerConnect(){
-  if(!drawerSupported()){ toast(t('drawer.unsupported')); return Promise.resolve(false); }
+  if(!drawerSupported()){ toast(t('drawer.unsupported'), 'error'); return Promise.resolve(false); }
   return navigator.usb.requestDevice({ filters: [] }).then(function(device){
     return drawerOpenDevice(device).then(function(ok){
-      if(!ok){ toast(t('drawer.connectFailed')); return false; }
+      if(!ok){ toast(t('drawer.connectFailed'), 'error'); return false; }
       hw.printer = { vendorId: device.vendorId, productId: device.productId, productName: device.productName || '', serialNumber: device.serialNumber || '' };
       saveHardware(); renderHardware(); toast(t('drawer.connected')); return true;
     });
   }).catch(function(e){
     if(e && e.name === 'NotFoundError') return false; /* user cancelled the picker */
-    toast(t('drawer.connectFailed')); return false;
+    toast(t('drawer.connectFailed'), 'error'); return false;
   });
 }
 
@@ -101,18 +101,18 @@ function kickDrawer(){
 }
 
 function openDrawerManual(){
-  if(!drawerSupported()){ toast(t('drawer.unsupported')); return; }
+  if(!drawerSupported()){ toast(t('drawer.unsupported'), 'error'); return; }
   kickDrawer().then(function(res){
     if(res === 'ok') toast(t('drawer.opened'));
-    else if(res === 'no-device') toast(t('drawer.notConnected'));
-    else toast(t('drawer.kickFailed'));
+    else if(res === 'no-device') toast(t('drawer.notConnected'), 'error');
+    else toast(t('drawer.kickFailed'), 'error');
   });
 }
 
 function maybeAutoKick(order){
   if(!hw.autoDrawer || drawerKickedOrders[order.id]) return;
   drawerKickedOrders[order.id] = true;
-  kickDrawer().then(function(res){ if(res !== 'ok') toast(t('drawer.kickFailed')); });
+  kickDrawer().then(function(res){ if(res !== 'ok') toast(t('drawer.kickFailed'), 'error'); });
 }
 
 function renderHardware(){
@@ -166,6 +166,27 @@ function downloadBlob(filename, blob){
 
 function downloadJson(filename, obj){
   downloadBlob(filename, new Blob([JSON.stringify(obj, null, 2)], {type:'application/json'}));
+}
+
+/* Stage 6: backup cadence — the last export time is recorded on every
+   backup (app.js export handler) and shown in Settings → Data, with a
+   gentle in-panel reminder (never a popup) when no backup ran in 7+ days. */
+const LAST_BACKUP_KEY = 'posHtmlLastBackup.v1';
+function recordLastBackup(){
+  try{ localStorage.setItem(LAST_BACKUP_KEY, String(Date.now())); }catch(e){ logSwallowed('lastBackup', e); }
+}
+function lastBackupAt(){
+  try{ const v = localStorage.getItem(LAST_BACKUP_KEY); return v ? Number(v) : 0; }catch(e){ logSwallowed('lastBackup', e); return 0; }
+}
+function updateBackupLines(){
+  const line = document.getElementById('lastBackupLine'); if(!line) return;
+  const at = lastBackupAt();
+  line.textContent = at ? t('backup.lastBackup', {date: fmtDate(at)}) : '';
+  line.classList.toggle('hidden', !at);
+  const rem = document.getElementById('backupReminderLine'); if(!rem) return;
+  const stale = !at || (Date.now() - at > 7 * 24 * 3600 * 1000);
+  rem.textContent = stale ? t('backup.backupReminder') : '';
+  rem.classList.toggle('hidden', !stale);
 }
 
 /* ================= XLSX export (hand-rolled, no libraries) ================= */
@@ -286,7 +307,14 @@ function onRestoreFilePicked(e){
 
 function renderCustomers(){
   const list = DB.customers.slice().sort(function(a,b){ return a.name.localeCompare(b.name); });
-  document.getElementById('customerList').innerHTML = list.map(function(c){
+  const custEl = document.getElementById('customerList');
+  if(!list.length){
+    custEl.innerHTML = '<div class="empty"><h3>' + esc(t('customers.empty')) + '</h3><p>' + esc(t('customers.emptyDetail')) + '</p><button class="btn primary" type="button" id="emptyAddCustomer">' + esc(t('customers.addFirst')) + '</button></div>';
+    const eb = document.getElementById('emptyAddCustomer');
+    if(eb) eb.addEventListener('click', function(){ openCustomerForm(null); });
+    return;
+  }
+  custEl.innerHTML = list.map(function(c){
     /* Net lifetime total (Stage 5a): a partially refunded order counts at
        total − refundedTotal; a fully refunded or voided one at 0. The
        order count still counts every order the customer made. */
@@ -316,27 +344,33 @@ function openCustomerForm(id){
     '<button class="btn primary" type="button" id="cfSave">' + esc(t('common.save')) + '</button></div>'
   );
   document.getElementById('cfSave').addEventListener('click', function(){
+    const saveBtn = document.getElementById('cfSave');
+    busyBtn(saveBtn, true, '…');
+    clearFieldError('cfName');
     const name = document.getElementById('cfName').value.trim();
-    if(!name){ toast(t('common.required')); return; }
+    if(!name){ markFieldRequired('cfName', t('customers.name')); busyBtn(saveBtn, false); document.getElementById('cfName').focus(); return; }
     const data = { name: name, phone: document.getElementById('cfPhone').value.trim(), address: document.getElementById('cfAddress').value.trim(), notes: document.getElementById('cfNotes').value.trim() };
     let savedCust = c;
     if(c) Object.assign(c, data);
     else { savedCust = Object.assign({ id: uid('c'), email: '' }, data); DB.customers.push(savedCust); }
     save([{ op: 'upsert', table: 'customers', row: savedCust, payload: toCustomerRow(savedCust) }]);
-    closeModal(); renderCustomers(); toast(t('customers.saved'));
+    closeModal(); renderCustomers(); flashSavedRow('customerList', 'data-edit-customer', savedCust.id);
   });
   const del = document.getElementById('cfDelete');
   if(del) del.addEventListener('click', function(){
     if(deny('customers_delete')) return;
-    if(!confirm(t('common.confirmDelete'))) return;
-    /* Stage 5d: capture the row BEFORE it is filtered out. Customer
-       creation is NOT logged (no such action in the catalog — do not
-       log it under a wrong action). */
-    const deletedCust = Object.assign({}, c);
-    DB.customers = DB.customers.filter(function(x){ return x.id !== c.id; });
-    save([{ op: 'delete', table: 'customers', rowId: c.id }]);
-    logAudit('customer.deleted', 'customers', c.id, deletedCust, null, null);
-    closeModal(); renderCustomers(); toast(t('customers.deleted'));
+    openConfirmSheet({ title: t('confirm.deleteCustomer'), body: t('confirm.deleteCustomerBody', {name: c.name}),
+      onConfirm: function(){
+        /* Stage 5d: capture the row BEFORE it is filtered out. Customer
+           creation is NOT logged (no such action in the catalog — do not
+           log it under a wrong action). */
+        const deletedCust = Object.assign({}, c);
+        DB.customers = DB.customers.filter(function(x){ return x.id !== c.id; });
+        save([{ op: 'delete', table: 'customers', rowId: c.id }]);
+        logAudit('customer.deleted', 'customers', c.id, deletedCust, null, null);
+        closeModal(); renderCustomers(); toast(t('customers.deleted'));
+      }
+    });
   });
 }
 
@@ -378,6 +412,8 @@ function renderSettingsForm(){
   if(updBtn) updBtn.onclick = checkForUpdate;
   const syncBtn = document.getElementById('syncNowBtn');
   if(syncBtn) syncBtn.onclick = manualSync;
+  const redownloadBtn = document.getElementById('redownloadBtn');
+  if(redownloadBtn) redownloadBtn.onclick = function(){ redownloadAll(); };
   const viewFailedBtn = document.getElementById('viewFailedBtn');
   if(viewFailedBtn) viewFailedBtn.onclick = openFailedSyncLog;
   updateSyncErrorDetail();
@@ -386,7 +422,13 @@ function renderSettingsForm(){
   updateSyncCounts().then(function(){ setSyncStatus(computeStatus()); });
   document.querySelectorAll('#setLangToggle button').forEach(function(b){ b.classList.toggle('active', b.dataset.lang === s.lang); });
   document.querySelectorAll('#setThemeToggle button').forEach(function(b){ b.classList.toggle('active', b.dataset.theme === currentTheme()); });
-  document.getElementById('staffList').innerHTML = DB.staff.map(function(m){
+  const staffEl = document.getElementById('staffList');
+  if(!DB.staff.length){
+    staffEl.innerHTML = '<div class="empty"><h3>' + esc(t('staff.empty')) + '</h3><p>' + esc(t('staff.emptyDetail')) + '</p><button class="btn primary" type="button" id="emptyAddStaff">' + esc(t('staff.addFirst')) + '</button></div>';
+    const eb = document.getElementById('emptyAddStaff');
+    if(eb) eb.addEventListener('click', function(){ openStaffForm(); });
+  } else {
+  staffEl.innerHTML = DB.staff.map(function(m){
     const linked = !!m.authUid;
     const member = linked ? memberForStaff(m) : null;
     const suspended = member ? member.active === false : !m.active;
@@ -407,6 +449,7 @@ function renderSettingsForm(){
         : '<button class="btn" type="button" data-link-staff="' + m.id + '">' + esc(t('staff.linkAccount')) + '</button>') +
       '<button class="btn icon-btn" type="button" data-del-staff="' + m.id + '" aria-label="Delete">✕</button></div>';
   }).join('');
+  }
   document.querySelectorAll('[data-link-staff]').forEach(function(b){
     b.addEventListener('click', function(){ openLinkStaffForm(b.dataset.linkStaff); });
   });
@@ -425,18 +468,22 @@ function renderSettingsForm(){
   document.querySelectorAll('[data-del-staff]').forEach(function(b){
     b.addEventListener('click', function(){
       if(deny('staff_manage')) return;
-      if(!confirm(t('common.confirmDelete'))) return;
-      /* Stage 5d: capture the row BEFORE it is filtered out. Role /
-         suspend / reactivate / link are RPC-audited (shop.member.*) —
-         only create/delete are logged here. */
       const deletedStaff = DB.staff.find(function(x){ return x.id === b.dataset.delStaff; });
-      const deletedSnap = deletedStaff ? Object.assign({}, deletedStaff) : null;
-      DB.staff = DB.staff.filter(function(x){ return x.id !== b.dataset.delStaff; });
-      save([{ op: 'delete', table: 'staff', rowId: b.dataset.delStaff }]);
-      logAudit('staff.deleted', 'staff', b.dataset.delStaff, deletedSnap, null, null);
-      renderSettingsForm(); toast(t('staff.deleted'));
+      openConfirmSheet({ title: t('confirm.deleteStaff'), body: t('confirm.deleteStaffBody', {name: deletedStaff ? deletedStaff.name : ''}),
+        onConfirm: function(){
+          /* Stage 5d: capture the row BEFORE it is filtered out. Role /
+             suspend / reactivate / link are RPC-audited (shop.member.*) —
+             only create/delete are logged here. */
+          const deletedSnap = deletedStaff ? Object.assign({}, deletedStaff) : null;
+          DB.staff = DB.staff.filter(function(x){ return x.id !== b.dataset.delStaff; });
+          save([{ op: 'delete', table: 'staff', rowId: b.dataset.delStaff }]);
+          logAudit('staff.deleted', 'staff', b.dataset.delStaff, deletedSnap, null, null);
+          renderSettingsForm(); toast(t('staff.deleted'));
+        }
+      });
     });
   });
+  updateBackupLines();
   renderHardware();
 }
 
@@ -625,14 +672,17 @@ function openStaffForm(){
   }
   document.getElementById('sfSave').addEventListener('click', function(){
     if(deny('staff_manage')) return;
+    const saveBtn = document.getElementById('sfSave');
+    busyBtn(saveBtn, true, '…');
+    clearFieldError('sfName'); clearFieldError('sfBranch');
     const name = document.getElementById('sfName').value.trim();
     const role = document.getElementById('sfRole').value;
     const branchId = document.getElementById('sfBranch').value || null;
     const email = document.getElementById('sfEmail').value.trim();
-    if(!name){ toast(t('common.required')); return; }
+    if(!name){ markFieldRequired('sfName', t('common.name')); busyBtn(saveBtn, false); document.getElementById('sfName').focus(); return; }
     /* A cashier must have a branch (the server CHECK enforces it too);
        the form must not let an owner create one and fail mysteriously. */
-    if(role === 'Cashier' && !branchId){ toast(t('common.required')); return; }
+    if(role === 'Cashier' && !branchId){ markFieldRequired('sfBranch', t('staff.branch')); busyBtn(saveBtn, false); document.getElementById('sfBranch').focus(); return; }
     const newStaff = { id: uid('s'), name: name, role: role, email: email, active: true, branchId: branchId, authUid: '' };
     DB.staff.push(newStaff);
     save([{ op: 'upsert', table: 'staff', row: newStaff, payload: toStaffRow(newStaff) }]);
@@ -641,12 +691,14 @@ function openStaffForm(){
     logAudit('staff.created', 'staff', newStaff.id, null, Object.assign({}, newStaff), null);
     closeModal(); renderSettingsForm();
     if(email) toast(t('staff.linkHint', {email: email}));
-    else toast(t('staff.saved'));
+    else flashSavedRow('staffList', 'data-del-staff', newStaff.id);
   });
 }
 
 function saveSettings(){
   if(deny('settings_shop')) return;
+  const sBtn = document.getElementById('saveSettingsBtn');
+  if(sBtn){ sBtn.disabled = true; sBtn.textContent = '…'; }
   /* Stage 5d: snapshot the six audited keys BEFORE the assignments, so
      the diff is the change itself. Language/theme are device-local and
      are not logged; invoicePrefix is not in the audited key list. */
@@ -674,7 +726,10 @@ function saveSettings(){
   if(Object.keys(changedNext).length){
     logAudit('settings.changed', 'app_settings', activeShopId, changedPrev, changedNext, {keys: Object.keys(changedNext)});
   }
-  applyLang(); toast(t('settings.saved'));
+  applyLang();
+  /* Stage 6 (C4): no toast — the Save button itself briefly shows the
+     saved state inline (applyLang above already restored its label). */
+  if(sBtn){ sBtn.disabled = false; sBtn.textContent = t('settings.saved'); setTimeout(function(){ if(sBtn.isConnected) sBtn.textContent = t('settings.save'); }, 1600); }
 }
 
 /* ================= init ================= */

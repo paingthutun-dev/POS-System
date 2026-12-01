@@ -374,9 +374,9 @@ function renderRefundSheet(){
       return '<div class="list-row' + (gone ? ' dimmed' : '') + '"><div class="grow"><strong>' + esc(it.product_name) + '</strong>' +
         '<small>' + money(it.unit_price) + ' · ' + esc(t('refunds.orderedRefunded', { ordered: it.ordered_qty, refunded: it.refunded_qty })) +
         (gone ? ' · ' + esc(t('refunds.alreadyRefunded')) : '') + '</small></div>' +
-        '<span class="stepper"><button type="button" data-rf-dec="' + esc(it.order_item_id) + '" aria-label="−" ' + (gone ? 'disabled' : '') + '>−</button>' +
+        '<span class="stepper"><button type="button" data-rf-dec="' + esc(it.order_item_id) + '" aria-label="' + esc(t('cart.decQty')) + '" ' + (gone ? 'disabled' : '') + '>−</button>' +
         '<input type="number" value="' + it.qty + '" min="0" max="' + it.refundable_qty + '" data-rf-qty="' + esc(it.order_item_id) + '" aria-label="Qty" ' + (gone ? 'disabled' : '') + '>' +
-        '<button type="button" data-rf-inc="' + esc(it.order_item_id) + '" aria-label="+" ' + (gone ? 'disabled' : '') + '>＋</button></span></div>';
+        '<button type="button" data-rf-inc="' + esc(it.order_item_id) + '" aria-label="' + esc(t('cart.incQty')) + '" ' + (gone ? 'disabled' : '') + '>＋</button></span></div>';
     }).join('') +
     '<div style="text-align:right;margin-top:8px"><button class="btn ghost" type="button" id="rfAll">' + esc(t('refunds.refundAll')) + '</button></div>';
   }
