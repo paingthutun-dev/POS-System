@@ -23,7 +23,6 @@ let lastSyncAt = null;     /* ms epoch of the last successful pull */
 let lastPullEmpty = false; /* the last pull found no rows in any table */
 let syncIncomplete = false; /* a count guard failed on the last pull */
 let flushBackoffStep = 0;
-let flushBlockedSingles = 0; /* 1.0.22: 403s single-failed this flush run */
 const BACKOFF_MS = [5000, 30000, 120000, 600000, 1800000];
 const PULL_PAGE = 500;
 const STALE_DAYS = 90;
@@ -153,18 +152,19 @@ function waitForFlushIdle(){
    entry failed, log, continue. Transient (network, 5xx, 429) → stop,
    keep the rest pending, retry with backoff. 401 → the session died
    (handleAuthError redirects) → stop. 403 → the membership is gone
-   (suspended) → entries blocked → stop. 1.0.22: a 403 with a LIVE
+   (suspended) → entries blocked → stop. 1.0.30 (b): a 403 with a LIVE
    membership (fresh server probe) is about that one entry, not the
-   membership — the first such 403 in a run fails just that entry
-   (named in the last-error slot + failed log) and the flush continues;
-   only a second 403 in the same run, or a 403 with no live membership,
-   blocks everything. */
+   membership — it fails just that entry (named in the last-error slot
+   + failed log) and the flush continues, on EVERY 403 in the run.
+   (1.0.22 failed only the first such 403 and blocked everything on
+   the second — a cashier's phone full of role-403s for products /
+   settings then blocked the whole outbox, including sales. Only a
+   403 with no live membership blocks everything now.) */
 function flushOutbox(opts){
   opts = opts || {};
   if(flushRunning) return Promise.resolve(false);
   if(!USE_IDB || !authSession) return Promise.resolve(false);
   flushRunning = true;
-  flushBlockedSingles = 0;
   setSyncStatus('syncing');
   return idb.table('outbox').where('status').equals('pending').sortBy('seq')
     .then(function(entries){
@@ -278,37 +278,34 @@ function flushEntry(entry){
       return idb.table('outbox').put(entry).then(function(){ return 'stop'; });
     }
     if(kind === 'blocked'){
-      /* 1.0.22 (F5/F6): a 403 used to block every pending entry while
-         hiding which call failed — the phone then showed only "no
-         permission (28)" with no way to learn more. Record the failing
-         call first (last-error slot + sync log), then decide with a
-         fresh server probe: a LIVE membership means the 403 is about
-         THIS entry, so fail just it (named in the failed log) and let
-         the flush continue; a dead membership — or a second 403 in the
-         same run — blocks everything. A probe that cannot tell falls
-         back to the cached verdict. */
+      /* 1.0.30 (b): a 403 used to block every pending entry while hiding
+         which call failed — the phone then showed only "no permission
+         (28)" with no way to learn more. Record the failing call first
+         (last-error slot + sync log), then decide with a fresh server
+         probe: a LIVE membership means the 403 is about THIS entry, so
+         fail just it (named in the failed log) and let the flush
+         continue — on EVERY 403 in the run, not just the first (1.0.22
+         blocked everything on the second 403, so a cashier's phone full
+         of role-403s for products / settings blocked the whole outbox,
+         including sales). Only a dead membership blocks everything. A
+         probe that cannot tell falls back to the cached verdict. */
       saveLastSyncError(entry.table || entry.rpc || '', err);
-      if(flushBlockedSingles === 0){
-        return probeActiveMembership().then(function(live){
-          if(live === null) live = hasActiveMembership();
-          if(live){
-            flushBlockedSingles++;
-            entry.status = 'failed';
-            entry.last_error = String((err && err.message) || err || '').slice(0, 300);
-            return idb.table('outbox').put(entry).then(function(){
-              logSyncEvent(entry, 'failed', entry.last_error);
-              if(entry.op === 'rpc' && entry.rpc === 'complete_sale') markSaleFailed(entry, entry.last_error);
-              if(entry.op === 'rpc' && (entry.rpc === 'record_stock_movement' || entry.rpc === 'transfer_stock' || entry.rpc === 'receive_purchase_order' || entry.rpc === 'reverse_movement')) markMovementFailed(entry, entry.last_error);
-              updateReservationCache();
-              return 'failed';
-            });
-          }
-          logSyncEvent(entry, 'blocked', String((err && err.message) || err || '').slice(0, 300));
-          return markEntriesBlocked().then(function(){ return 'stop'; });
-        });
-      }
-      logSyncEvent(entry, 'blocked', String((err && err.message) || err || '').slice(0, 300));
-      return markEntriesBlocked().then(function(){ return 'stop'; });
+      return probeActiveMembership().then(function(live){
+        if(live === null) live = hasActiveMembership();
+        if(live){
+          entry.status = 'failed';
+          entry.last_error = String((err && err.message) || err || '').slice(0, 300);
+          return idb.table('outbox').put(entry).then(function(){
+            logSyncEvent(entry, 'failed', entry.last_error);
+            if(entry.op === 'rpc' && entry.rpc === 'complete_sale') markSaleFailed(entry, entry.last_error);
+            if(entry.op === 'rpc' && (entry.rpc === 'record_stock_movement' || entry.rpc === 'transfer_stock' || entry.rpc === 'receive_purchase_order' || entry.rpc === 'reverse_movement')) markMovementFailed(entry, entry.last_error);
+            updateReservationCache();
+            return 'failed';
+          });
+        }
+        logSyncEvent(entry, 'blocked', String((err && err.message) || err || '').slice(0, 300));
+        return markEntriesBlocked().then(function(){ return 'stop'; });
+      });
     }
     /* Permanent failure: the entry is failed (not retried forever), the
        user is told (failed-sync log + Dashboard banner), the flush
@@ -667,6 +664,18 @@ function pullTableAll(table, startCursor, retried){
    cross-check itself never fails the pull. */
 function checkTableCount(table, receivedTotal){
   if(receivedTotal === null) return Promise.resolve(true);
+  /* 1.0.30 (c): sync_table_count() is SECURITY DEFINER and counts the
+     WHOLE shop's rows, but the pull only receives the rows RLS lets this
+     role see — a cashier gets her own 3 orders vs 31, and 0 refund_items
+     vs >=3, so the cross-check tripped on every full pull and the
+     watermark never advanced ("Last sync: —"). Enforce only for roles
+     that see every row (owner/admin); for cashier/manager — and for an
+     unresolved role — skip it (countOk true, so the pull completes
+     clean). A skipped guard only loses a diagnostic, never corrupts
+     data: pullTableAll's own collected-vs-total check still sets
+     res.incomplete independently. */
+  const r = activeRole();
+  if(r !== 'owner' && r !== 'admin') return Promise.resolve(true);
   return sbRpc('sync_table_count', { p_shop_id: activeShopId, p_table: table }).then(function(n){
     return Number(n) === receivedTotal;
   }).catch(function(e){ logSwallowed('tableCount', e); return true; });
@@ -721,7 +730,7 @@ function syncMetaPut(name, value){
    does not flag a conflict for rows that are byte-identical to the
    server — only real differences conflict. Local-only fields
    (_dirty, _base_updated_at, photoPending) are excluded. */
-function rowsEqual(serverRow, localRow){
+function rowsEqual(serverRow, localRow, ignore){
   const keys = Object.keys(serverRow);
   const a = {}, b = {};
   /* Canonical "no value": null, undefined and '' are the same empty —
@@ -731,8 +740,35 @@ function rowsEqual(serverRow, localRow){
      seed rows' dirty flag and the flush re-sends them all (and a later
      delta pull can then miss a row whose timestamp moved backwards). */
   const norm = function(v){ return (v == null || v === '') ? null : v; };
-  keys.forEach(function(k){ a[k] = norm(serverRow[k]); b[k] = norm(localRow[k]); });
+  keys.forEach(function(k){
+    /* 1.0.30 (e): `ignore` lists fields that are not business diffs —
+       the pull source cannot provide them, or the server owns them —
+       so they must not keep a row dirty (see mergeIgnoreFields). */
+    if(ignore && ignore.indexOf(k) >= 0) return;
+    a[k] = norm(serverRow[k]); b[k] = norm(localRow[k]);
+  });
   return JSON.stringify(a) === JSON.stringify(b);
+}
+
+/* 1.0.30 (e): fields the pull source cannot provide, or the server
+   owns — a dirty row whose ONLY diffs are these matches the server,
+   and its _dirty clears instead of re-enqueueing forever. products:
+   costPrice — cashiers pull products_public, which has NO cost_price
+   column (STEP 3 file 02 G4), so fromProductRow maps it to 0 while the
+   local row holds the real cost (probe-proven: the only differing
+   field on a cashier pull); costPrice is ignored ONLY on such a pull —
+   a manager+ pull carries the real cost, so a cost diff there is a
+   real edit. stock — the ledger-maintained rollup (apply_stock_change
+   / complete_sale own it; the app never writes it except through
+   movements — inventory.js STEP 5 §9.3), so a stale local stock is
+   never a business diff. Every other table — app_settings included —
+   has no such field (probe-proven: identical settings compare equal),
+   so their ignore list is empty and the comparison is unchanged. */
+function mergeIgnoreFields(table){
+  if(table !== 'products') return [];
+  const ignore = ['stock'];
+  if(!can('cost_prices')) ignore.push('costPrice');
+  return ignore;
 }
 
 /* A lost conflict: the server version wins, the local version is kept
@@ -777,9 +813,13 @@ function mergeTable(table, serverRows, tombstoned, opts){
       const incoming = fromAppSettingsRow(sr);
       if(local && local._dirty){
         const base = local._base_updated_at || null;
-        if(base && sr.updated_at && sr.updated_at > base && !rowsEqual(incoming, local)){
+        /* 1.0.30 (e): compare business fields only (mergeIgnoreFields —
+           app_settings has no unprovidable / server-managed field, so
+           this is rowsEqual here; the call keeps the rule uniform). */
+        const match = rowsEqual(incoming, local, mergeIgnoreFields(table));
+        if(base && sr.updated_at && sr.updated_at > base && !match){
           preserveConflict(table, local, sr.updated_at);
-        } else if(!rowsEqual(incoming, local)){
+        } else if(!match){
           /* Only we changed it (or no base): keep the local settings;
              the flush sends them. */
           return;
@@ -853,6 +893,13 @@ function mergeTable(table, serverRows, tombstoned, opts){
     const row = meta.from(sr);
     incomingIds[String(row.id)] = true;
     const local = arr.find(function(x){ return String(x.id) === String(row.id); });
+    /* 1.0.30 (e): a cashier pull comes from products_public, which has no
+       cost_price — the mapped row carries costPrice 0, which must not
+       overwrite the real local cost (an owner editing the product on
+       this device later would otherwise push cost 0 to the server).
+       Hoisted: both the clean-merge and the conflict branch below need
+       it. */
+    const keepCost = local && table === 'products' && !can('cost_prices') ? local.costPrice : null;
     if(!local){
       row._base_updated_at = sr.updated_at || null;
       row._dirty = 0;
@@ -870,13 +917,21 @@ function mergeTable(table, serverRows, tombstoned, opts){
       local._dirty = 0;
       if(pending) local.photoPending = pending;
       if(keepPhoto) local.photo = keepPhoto;
+      if(keepCost != null) local.costPrice = keepCost;
       storePuts.push(local);
     } else {
       const base = local._base_updated_at || null;
-      if(!base || !sr.updated_at || sr.updated_at <= base || rowsEqual(row, local)){
+      /* 1.0.30 (e): compare business fields only — a row whose only
+         diffs are fields the pull source cannot provide (costPrice via
+         products_public) or the server owns (stock, the ledger rollup)
+         matches, and its _dirty clears instead of re-enqueueing
+         forever. The local values are kept (no Object.assign here):
+         the next pull refreshes the stock from the server. */
+      const match = rowsEqual(row, local, mergeIgnoreFields(table));
+      if(!base || !sr.updated_at || sr.updated_at <= base || match){
         /* Only we changed it, or the rows are identical: keep local;
            the flush sends it (or it is already the server's value). */
-        if(rowsEqual(row, local)){ local._base_updated_at = sr.updated_at || null; local._dirty = 0; storePuts.push(local); }
+        if(match){ local._base_updated_at = sr.updated_at || null; local._dirty = 0; storePuts.push(local); }
       } else {
         preserveConflict(table, local, sr.updated_at);
         const pending = (table === 'products' && local.photoPending) ? local.photoPending : null;
@@ -884,6 +939,7 @@ function mergeTable(table, serverRows, tombstoned, opts){
         local._base_updated_at = sr.updated_at || null;
         local._dirty = 0;
         if(pending) local.photoPending = pending;
+        if(keepCost != null) local.costPrice = keepCost;
         storePuts.push(local);
       }
     }
@@ -1112,14 +1168,46 @@ function pullAll(opts){
    yet get one — the migration marked every imported row _dirty, and the
    first flush re-sends them as upserts. Runs after the pull so a row
    that lost a conflict is not re-enqueued. */
+/* 1.0.30 (a) + (f): role-gate + dedupe against failed entries too.
+   (a) Never enqueue an upsert the current role cannot write — RLS would
+   403 it on every flush, and the entry then sat failed forever while the
+   next sign-in re-enqueued a duplicate. Verified against STEP 2 file 04
+   policies: products → products_manage (owner/admin/manager, "products
+   write/update/delete manager plus", 04:169-182); staff → staff_manage
+   (owner/admin, "staff write owner admin", 04:398-402); suppliers /
+   purchase_orders / purchase_order_items → stock_manage
+   (owner/admin/manager, "write manager plus", 04:408-413 / 04:421-436 /
+   04:450-461); app_settings → settings_shop (owner/admin,
+   "app_settings write/update owner admin", 04:533-541); customers →
+   customers_add (all roles — "customers insert/update member",
+   04:200-207, cashiers must still add customers). Expenses keep the
+   pushed-watermark rule instead of a perm: a cashier may INSERT but not
+   UPDATE ("expenses insert member", 04:313-318 vs "expenses write
+   manager plus", 04:319-329), so only a never-pushed expense is
+   enqueued — flushUpsert enforces the same rule on send. can() fails
+   open when no role is resolved, so an unresolved role still enqueues
+   everything; the server (RLS) is the real enforcement.
+   (f) hasUpsert used to cover 'pending' entries only, so a dirty row
+   with a 'failed' entry got a NEW pending duplicate on every sign-in —
+   the 8 entries re-appearing under Nann. Failed entries dedupe too now
+   (their Retry / Discard in the failed-sync log is the way back). */
 function enqueueDirtyRows(){
   if(!USE_IDB) return Promise.resolve();
-  return idb.table('outbox').where('status').equals('pending').toArray().then(function(pending){
+  return idb.table('outbox').where('status').anyOf(['pending', 'failed']).toArray().then(function(existing){
     const hasUpsert = {};
-    (pending || []).forEach(function(e){ if(e.op === 'upsert') hasUpsert[e.table + ':' + e.row_id] = true; });
+    (existing || []).forEach(function(e){ if(e.op === 'upsert') hasUpsert[e.table + ':' + e.row_id] = true; });
+    const pushed = loadPushed();
+    const ENQUEUE_PERM = { products: 'products_manage', staff: 'staff_manage', suppliers: 'stock_manage', purchase_orders: 'stock_manage', purchase_order_items: 'stock_manage', customers: 'customers_add', app_settings: 'settings_shop' };
     const adds = [];
     const put = function(table, row, payload, conflict){
       if(hasUpsert[table + ':' + row.id]) return;
+      if(table === 'expenses'){
+        /* 1.0.30 (a): cashiers may INSERT expenses but not UPDATE them —
+           a pushed expense is never re-enqueued (mirror flushUpsert). */
+        if(!can('expenses_manage') && pushed.expenses.indexOf(row.id) >= 0) return;
+      } else if(ENQUEUE_PERM[table] && !can(ENQUEUE_PERM[table])){
+        return;
+      }
       adds.push({ shop_id: activeShopId || null, branch_id: activeBranchId || null, op: 'upsert', table: table, row_id: row.id, payload: payload, conflict: conflict || 'id', rpc: null, idempotency_key: null, status: 'pending', attempts: 0, last_error: '', last_attempt_at: null, created_at: Date.now() });
     };
     (DB.products || []).forEach(function(p){ if(p._dirty) put('products', p, toProductRow(p)); });
@@ -1129,7 +1217,7 @@ function enqueueDirtyRows(){
     (DB.suppliers || []).forEach(function(s){ if(s._dirty) put('suppliers', s, toSupplierRow(s)); });
     (DB.purchaseOrders || []).forEach(function(po){ if(po._dirty) put('purchase_orders', po, toPurchaseOrderRow(po)); });
     (DB.purchaseOrderItems || []).forEach(function(it){ if(it._dirty) put('purchase_order_items', it, toPurchaseOrderItemRow(it)); });
-    if(DB.settings && DB.settings._dirty){
+    if(DB.settings && DB.settings._dirty && !hasUpsert['app_settings:' + activeShopId] && can('settings_shop')){
       adds.push({ shop_id: activeShopId || null, branch_id: activeBranchId || null, op: 'upsert', table: 'app_settings', row_id: activeShopId, payload: toAppSettingsRow(DB), conflict: 'shop_id', rpc: null, idempotency_key: null, status: 'pending', attempts: 0, last_error: '', last_attempt_at: null, created_at: Date.now() });
     }
     if(!adds.length) return;
@@ -1333,7 +1421,19 @@ function discardEntryNow(e){
     /* Discarding an edit abandons it: clear _dirty so the next pull
        takes the server's version instead of keeping a stale local one. */
     const meta = TABLE_META[e.table];
-    if(meta && meta.arr){
+    if(e.table === 'app_settings'){
+      /* 1.0.30 (d): TABLE_META.app_settings.arr is null, so the branch
+         below skipped settings entirely — a discarded settings edit
+         kept _dirty and resurrects on the next sign-in (enqueueDirtyRows
+         re-enqueues it). Mirror markRowSynced: clear DB.settings._dirty
+         and the stored app_settings row's _dirty. */
+      if(DB && DB.settings) DB.settings._dirty = 0;
+      cleanup.push(idb.table('app_settings').toArray().then(function(rows){
+        const row = rows[0]; if(!row) return;
+        row._dirty = 0;
+        return idb.table('app_settings').put(row);
+      }));
+    } else if(meta && meta.arr){
       const row = DB[meta.arr].find(function(r){ return String(r.id) === String(e.row_id); });
       if(row) row._dirty = 0;
       cleanup.push(idb.table(e.table).get(e.row_id).then(function(stored){

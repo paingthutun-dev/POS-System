@@ -198,7 +198,7 @@ function atDay(offset, h, m){
 
 /* ================= seed demo data (mirrors hosted POS demo) ================= */
 
-const APP_VERSION = '1.0.29'; /* Stage 6 STEP 10 UI/UX */ /* shown on the login screen and in Settings → About */
+const APP_VERSION = '1.0.30'; /* 1.0.30 cashier-sync fix */ /* shown on the login screen and in Settings → About */
 
 /* Stage 6: tagged one-line log for best-effort catches that used to
    swallow silently (database.js / sync.js / app.js). The work stays
