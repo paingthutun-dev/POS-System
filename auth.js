@@ -136,10 +136,9 @@ function rekeyLocalDb(){
    the saved owner/shop. Returns a promise of true when data was
    discarded, false when the local data already belonged to this shop. */
 function discardForeignLocal(){
-  const lastOwner = loadOwner();
   const u = authUid();
   const lastShop = loadLocalShopId();
-  const foreign = (lastOwner && u && lastOwner !== u) || (lastShop && activeShopId && lastShop !== activeShopId);
+  const foreign = (lastShop && activeShopId && lastShop !== activeShopId);
   if(!foreign) return Promise.resolve(false);
   const saveSafetyCopy = function(){
     if(!USE_IDB) return Promise.resolve(0);
@@ -484,16 +483,20 @@ function enterApp(){
   document.getElementById('loginScreen').classList.add('hidden');
   updateAuthUI();
   applyLang();
-  /* 1.0.23 (LATENT-12): the app used to render before membership
-     resolution and before the foreign-shop discard — on a shared
-     device, signing in as a different user (or a different saved shop)
-     briefly showed the previous shop's data. Seed the in-memory DB
-     when the saved owner/shop does not match this sign-in; initialSync's
-     discard still does the full store wipe. */
-  const lastOwner = loadOwner();
+  /* 1.0.23 (LATENT-12), narrowed 1.0.31 fold-in 2: the app used to render
+     before membership resolution and before the foreign-shop discard —
+     on a shared device, signing in as a different user (or a different
+     saved shop) briefly showed the previous shop's data. Seed the
+     in-memory DB when the saved SHOP does not match this sign-in;
+     initialSync's discard still does the full store wipe. Same-shop
+     member switches keep the shop's data (it is the same shop) — the
+     old uid half reseeded demo rows on every owner↔cashier switch, and
+     the seed stamp (database.js:62-69) re-dirtied them, so
+     enqueueDirtyRows flushed demo rows to the real shop's server and
+     Pending order rows vanished from the device. */
   const cachedShop = (loadMembership() || {}).shopId;
   const lastShop = loadLocalShopId();
-  if((lastOwner && authUid() && lastOwner !== authUid()) || (cachedShop && lastShop && cachedShop !== lastShop)) DB = seedData();
+  if(cachedShop && lastShop && cachedShop !== lastShop) DB = seedData();
   showView(landingView());
   /* 1.0.24 — the stack starts with TWO home entries (a guard entry below
      home), so a back press at home is consumed instead of exiting the

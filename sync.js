@@ -226,6 +226,15 @@ function flushOutbox(opts){
         });
       });
     })
+    .then(function(res){
+      /* 1.0.31: backstop sweep — runs on every flush completion (success
+         or stopped, including the empty-outbox early return above, which
+         resolves through this .then). A flush that just succeeded may
+         have cleared rows whose failed duplicates are still queued; drop
+         the stale ones. The flush result passes through untouched, and
+         the sweep never throws (it resolves 0 on any failure). */
+      return sweepStaleUpserts().then(function(){ return res; });
+    })
     .catch(function(e){
       /* 1.0.23 (D3): the old catch reset the guard and set the status
          but recorded nothing and scheduled no retry — a reset-phase
@@ -237,7 +246,10 @@ function flushOutbox(opts){
       logSyncEvent(null, 'failed', String((e && e.message) || e).slice(0, 200));
       scheduleFlushRetry();
       setSyncStatus(computeStatus());
-      return false;
+      /* 1.0.31: sweep even on a failed flush — a failed entry's row
+         stays _dirty, so the helper keeps it; only rows already proven
+         clean (by an earlier pull) can drop here. */
+      return sweepStaleUpserts().then(function(){ return false; });
     });
 }
 
@@ -408,7 +420,7 @@ function markRowSynced(table, rowId, updatedAt){
       const row = rows[0]; if(!row) return;
       row._dirty = 0; if(updatedAt) row._base_updated_at = updatedAt;
       return idb.table('app_settings').put(row);
-    }).catch(function(e){ logSwallowed('markRowSynced', e); });
+    }).then(function(){ return dropStaleUpserts('app_settings', activeShopId); }).catch(function(e){ logSwallowed('markRowSynced', e); });
     return;
   }
   const arr = DB ? DB[meta.arr] : null;
@@ -418,7 +430,123 @@ function markRowSynced(table, rowId, updatedAt){
     if(!stored) return;
     stored._dirty = 0; if(updatedAt) stored._base_updated_at = updatedAt;
     return idb.table(table).put(stored);
-  }).catch(function(e){ logSwallowed('markRowSynced', e); });
+    /* 1.0.31: the push just succeeded, so any failed/blocked upsert for
+       this row is a stale duplicate of what the server now has — drop
+       it once the stored put has landed (the helper's stored-row
+       check then sees _dirty 0). Runs even when no stored row exists:
+       the in-memory row was just cleared, which is proof enough. */
+  }).then(function(){ return dropStaleUpserts(table, rowId); }).catch(function(e){ logSwallowed('markRowSynced', e); });
+}
+
+/* ================= 1.0.31 — stale failed-sync auto-cleanup ================= */
+/* Nann's phone held 8 failed outbox entries (7 products + 1 app_settings,
+   all sb 403) that no phone-side step could clear: the owner account's
+   Failed-syncs list shows nothing, so nobody could Retry/Discard them.
+   1.0.30 stops NEW bad entries; this drops the stale ones the moment the
+   row is provably in sync with the server — i.e. its _dirty is 0, which
+   only happens after a successful push (markRowSynced) or after a pull
+   merge compared the row with the server and took the server's value
+   (mergeTable). The entry's payload is then a duplicate of what the
+   server already has, so deleting it loses nothing. */
+function dropStaleUpserts(table, rowId){
+  /* Never throw, never block the caller: every failure resolves 0. */
+  try{
+    if(!USE_IDB || !table || rowId == null || String(rowId) === '') return Promise.resolve(0);
+    const meta = TABLE_META[table];
+    if(table !== 'app_settings' && (!meta || !meta.arr)) return Promise.resolve(0);
+    return idb.table('outbox').where('status').anyOf(['failed', 'blocked']).toArray().then(function(entries){
+      const stale = (entries || []).filter(function(e){
+        /* GUARDS — all must hold, or the entry is kept:
+           op is 'upsert' (never 'rpc', 'delete' or 'reset'); status is
+           'failed' or 'blocked' (never 'pending'); the row matches this
+           (table, rowId); and the entry belongs to this shop (entries
+           with no shop recorded predate shop resolution — keep the
+           shop check permissive for those). */
+        if(e.op !== 'upsert') return false;
+        if(e.table !== table || String(e.row_id) !== String(rowId)) return false;
+        if(e.shop_id && activeShopId && String(e.shop_id) !== String(activeShopId)) return false;
+        return true;
+      });
+      if(!stale.length) return 0;
+      /* The row must exist AND be clean. The stored row is the proof
+         that survives a reload; the in-memory row is the proof at merge
+         time, when the stored put has not landed yet (mergeTable calls
+         this while storePuts are still queued). Either one clean is
+         proof the row matches the server — _dirty is only cleared by a
+         successful push or a server-compared merge. A row missing in
+         both places, or dirty in both, keeps its entries: when in
+         doubt, keep the entry. */
+      let memRow = null;
+      if(table === 'app_settings'){
+        memRow = (DB && DB.settings) || null;
+      } else if(meta && meta.arr){
+        const arr = DB ? DB[meta.arr] : null;
+        memRow = arr ? (arr.find(function(r){ return String(r.id) === String(rowId); }) || null) : null;
+      }
+      const storedP = table === 'app_settings'
+        ? idb.table('app_settings').get(rowId).then(function(stored){
+            if(stored) return stored;
+            /* Fall back to the shop's row however it is keyed (mirrors
+               markRowSynced's rows[0] read). */
+            return idb.table('app_settings').toArray().then(function(rows){
+              return (rows || []).find(function(r){ return String(r.shopId) === String(rowId); }) || rows[0] || null;
+            });
+          })
+        : idb.table(table).get(rowId);
+      return storedP.then(function(stored){
+        const memClean = !!memRow && memRow._dirty === 0;
+        const storedClean = !!stored && stored._dirty === 0;
+        if(!memRow && !stored) return 0;
+        if(!memClean && !storedClean) return 0;
+        return idb.table('outbox').bulkDelete(stale.map(function(e){ return e.seq; })).then(function(){
+          stale.forEach(function(e){
+            try{
+              logSyncEvent(e, 'discarded', 'stale — row already in sync with server');
+              /* Mirror auditDiscard(): action 'sync.outbox_discarded',
+                 entity 'outbox', entityId the entry seq, next the entry
+                 identity, details the reason + attempts, occurred_at
+                 the entry's created_at — so the row is dated when the
+                 entry was queued, not when it was dropped. Best effort:
+                 logAudit never throws and never blocks. */
+              logAudit('sync.outbox_discarded', 'outbox', String(e.seq), null,
+                {op: e.op, table: e.table, rpc: e.rpc || null, row_id: e.row_id || null},
+                {reason: 'stale — row already in sync with server', attempts: e.attempts || 0},
+                e.created_at || null);
+            }catch(err){ logSwallowed('dropStaleAudit', err); }
+          });
+          return updateSyncCounts().then(function(){ return stale.length; });
+        });
+      });
+    }).catch(function(e){ logSwallowed('dropStaleUpserts', e); return 0; });
+  }catch(e){ logSwallowed('dropStaleUpserts', e); return Promise.resolve(0); }
+}
+
+/* Backstop sweep: after a flush or a pull, drop every failed/blocked
+   upsert whose row is already clean — covering the paths the direct
+   call sites miss (a row whose _dirty cleared on an earlier pull that
+   predates 1.0.31, and the non-dirty / !local merge branches, which
+   deliberately do not call dropStaleUpserts). One outbox query + one
+   row lookup per candidate, all deletions through the helper's guards
+   above — nothing is deleted except through dropStaleUpserts. */
+function sweepStaleUpserts(){
+  try{
+    if(!USE_IDB) return Promise.resolve(0);
+    return idb.table('outbox').where('status').anyOf(['failed', 'blocked']).toArray().then(function(entries){
+      const keys = {};
+      (entries || []).forEach(function(e){
+        if(e.op !== 'upsert' || !e.table || e.row_id == null) return;
+        keys[e.table + ':' + String(e.row_id)] = { table: e.table, row_id: e.row_id };
+      });
+      const list = Object.keys(keys).map(function(k){ return keys[k]; });
+      let chain = Promise.resolve(0);
+      list.forEach(function(item){
+        chain = chain.then(function(n){
+          return dropStaleUpserts(item.table, item.row_id).then(function(d){ return n + d; });
+        });
+      });
+      return chain;
+    }).catch(function(e){ logSwallowed('sweepStaleUpserts', e); return 0; });
+  }catch(e){ logSwallowed('sweepStaleUpserts', e); return Promise.resolve(0); }
 }
 
 /* ================= blocked (suspended member) ================= */
@@ -829,7 +957,12 @@ function mergeTable(table, serverRows, tombstoned, opts){
       DB.settings = incoming;
       DB.settings._dirty = 0;
       if(sr.updated_at) DB.settings._base_updated_at = sr.updated_at;
-      return idb.table('app_settings').put(row);
+      /* 1.0.31: the merge just took the server row and cleared _dirty
+         (clean local, dirty-but-matching, or server-wins conflict — the
+         only-we-changed early return above does NOT reach here), so any
+         failed/blocked settings upsert is stale. Runs after the stored
+         put lands, so the helper's stored-row check sees _dirty 0. */
+      return idb.table('app_settings').put(row).then(function(){ return dropStaleUpserts('app_settings', activeShopId); });
     });
   }
   const arr = DB[meta.arr] || [];
@@ -931,7 +1064,7 @@ function mergeTable(table, serverRows, tombstoned, opts){
       if(!base || !sr.updated_at || sr.updated_at <= base || match){
         /* Only we changed it, or the rows are identical: keep local;
            the flush sends it (or it is already the server's value). */
-        if(match){ local._base_updated_at = sr.updated_at || null; local._dirty = 0; storePuts.push(local); }
+        if(match){ local._base_updated_at = sr.updated_at || null; local._dirty = 0; storePuts.push(local); /* 1.0.31: rows are identical, so the row is provably in sync — drop any failed/blocked upsert for it (fire-and-forget; the helper reads the in-memory row, whose _dirty was just cleared). */ dropStaleUpserts(table, row.id); }
       } else {
         preserveConflict(table, local, sr.updated_at);
         const pending = (table === 'products' && local.photoPending) ? local.photoPending : null;
@@ -941,6 +1074,15 @@ function mergeTable(table, serverRows, tombstoned, opts){
         if(pending) local.photoPending = pending;
         if(keepCost != null) local.costPrice = keepCost;
         storePuts.push(local);
+        /* 1.0.31: the server version won and the local edit is gone
+           (preserved in the conflicts store) — any failed/blocked
+           upsert for this row is stale. Fire-and-forget: the helper
+           reads the in-memory row, whose _dirty was just cleared; the
+           stored put lands with the rest of storePuts at the end of
+           the merge. Deliberately NOT called in the non-dirty branch
+           above (row was never dirty there) or the !local branch (no
+           local row existed) — the post-pull sweep covers those. */
+        dropStaleUpserts(table, row.id);
       }
     }
   });
@@ -1592,7 +1734,14 @@ function initialSync(){
      (with a JSON safety copy of its pending outbox first). */
   discardForeignLocal().then(function(foreign){
     discardForeignLocalDone = foreign;
-    return pullAll();
+    return pullAll().then(function(pulled){
+      /* 1.0.31: backstop sweep — the pull just merged server rows and
+         cleared _dirty on rows whose failed upserts are still queued
+         (notably the pre-1.0.31 stale entries); drop them now. Runs
+         whether the pull succeeded or not — a row is only dropped when
+         its _dirty is 0, so a half-pulled table keeps its entries. */
+      return sweepStaleUpserts().then(function(){ return pulled; });
+    });
   }).then(function(pulled){
     /* 1.0.23 (D9): computeStatus() already says 'offline' when the
        device is offline and 'incomplete' when the pull threw — forcing
@@ -1672,7 +1821,10 @@ function manualSync(opts){
         return flushOutbox({ pullAfter: false });
       });
     }).then(function(){
-      return pullAll(opts.full ? { full: true } : undefined);
+      return pullAll(opts.full ? { full: true } : undefined).then(function(pulled){
+        /* 1.0.31: backstop sweep — see initialSync. */
+        return sweepStaleUpserts().then(function(){ return pulled; });
+      });
     }).then(function(){
       /* 1.0.23 (D9): computeStatus() says 'offline' when offline and
          'incomplete' when the pull threw — forcing 'offline'/'failed'

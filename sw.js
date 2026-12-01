@@ -8,7 +8,7 @@
    keeps serving its old cache-first files — so a release that does not
    bump CACHE never reaches the phone, and the user has to clear the
    browser cache by hand. The activate handler below deletes old caches. */
-const CACHE = 'pos-system-v22';
+const CACHE = 'pos-system-v23';
 const ASSETS = [
   'index.html',
   'styles.css',
