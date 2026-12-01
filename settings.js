@@ -443,11 +443,12 @@ function renderSettingsForm(){
     }).join('');
     return '<div class="list-row"><div class="avatar">' + esc(m.name.trim().charAt(0).toUpperCase()) + '</div>' +
       '<div class="grow"><strong>' + esc(m.name) + '</strong><small>' + esc(tRole(m.role)) + (m.email ? ' · ' + esc(m.email) : '') + (branchName ? ' · ' + esc(branchName) : '') + (suspended ? ' · ' + esc(t('staff.suspended')) : '') + '</small></div>' +
+      '<div class="staff-actions">' +
       (linked
         ? (shownRole === 'owner' ? '' : '<select data-role-staff="' + m.id + '" style="width:auto;min-width:0" aria-label="' + esc(t('staff.role')) + '">' + roleOpts + '</select>') +
           (isSelf ? '' : '<button class="btn" type="button" data-suspend-staff="' + m.id + '">' + esc(t(suspended ? 'staff.reactivate' : 'staff.suspend')) + '</button>')
         : '<button class="btn" type="button" data-link-staff="' + m.id + '">' + esc(t('staff.linkAccount')) + '</button>') +
-      '<button class="btn icon-btn" type="button" data-del-staff="' + m.id + '" aria-label="Delete">✕</button></div>';
+      '<button class="btn icon-btn" type="button" data-del-staff="' + m.id + '" aria-label="Delete">✕</button></div></div>';
   }).join('');
   }
   document.querySelectorAll('[data-link-staff]').forEach(function(b){

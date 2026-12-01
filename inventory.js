@@ -143,7 +143,7 @@ function renderProducts(){
       ? '<span class="badge good">' + esc(t('products.active')) + '</span>'
       : '<span class="badge">' + esc(t('products.inactive')) + '</span>';
     return '<div class="prod-trow"><div class="c-img"><div class="prod-thumb">' + prodTile(p) + '</div></div>' +
-      '<div class="c-name"><strong>' + esc(p.name) + '</strong><small><span class="m-sku">' + esc(p.sku) + '</span><span class="m-cat"> · ' + esc(tCat(p.category)) + '</span></small></div>' +
+      '<div class="c-name"><strong>' + esc(p.name) + '</strong><small><span class="m-sku">' + esc(p.sku) + '</span><span class="m-cat"> · ' + esc(tCat(p.category)) + '</span>' + (p.active ? '' : '<span class="m-status"> · ' + esc(t('products.inactive')) + '</span>') + '</small></div>' +
       '<div class="c-cat">' + esc(tCat(p.category)) + '</div>' +
       '<div class="c-price">' + money(effPrice(p)) + '</div>' +
       '<div class="c-stock"><span class="stock-num' + stockCls + '">' + availableStock(p) + '</span></div>' +

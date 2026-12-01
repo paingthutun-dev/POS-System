@@ -121,6 +121,20 @@ small{color:var(--dim)}
 .list-row:last-child{border-bottom:0}
 .list-row .grow{flex:1;min-width:0}
 .list-row strong,.list-row small{display:block}
+/* 1.0.29 (staff row): the role select + Suspend + delete sit in one
+   .staff-actions group so phones can wrap them under the info line. */
+.staff-actions{display:flex;gap:12px;align-items:center}
+/* 1.0.29 (staff row, scoped): single-line meta lists (staff, customers,
+   suppliers, orders, expenses) ellipsize their name/meta lines so a long
+   email can never paint under the controls. SCOPED ON PURPOSE — the
+   movement-history and PO lists carry multi-line notes with <br> and MUST
+   keep wrapping: a global nowrap here expanded the inventory panel's
+   min-content and broke the strip suite (B3/B7, run-131). */
+#staffList .list-row strong,#staffList .list-row small,
+#customerList .list-row strong,#customerList .list-row small,
+#supplierList .list-row strong,#supplierList .list-row small,
+#orderList .list-row strong,#orderList .list-row small,
+#expenseList .list-row strong,#expenseList .list-row small{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .list-row strong{font-size:13px}
 .list-row small{font-size:11px;color:var(--dim);margin-top:3px}
 .list-row .amt{text-align:right;font-weight:800;font-size:13px;white-space:nowrap}
@@ -148,6 +162,7 @@ small{color:var(--dim)}
 .prod-trow .c-name strong{display:block;font-size:13px;font-weight:700;line-height:1.45;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .prod-trow .c-name small{display:block;font-size:11px;color:var(--dim);margin-top:2px;line-height:1.5;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .prod-trow .c-name small .m-cat{display:none}
+.prod-trow .c-name small .m-status{display:none}
 .prod-trow .c-cat{color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .prod-trow .c-price{font-weight:800}
 .prod-trow .stock-num{font-weight:800}
@@ -423,6 +438,15 @@ html.dark .sync-banner{background:#451a03;color:#fcd34d;border-color:#92400e}
   .prod-trow .prod-thumb{width:28px;height:28px;border-radius:8px;font-size:15px}
   .prod-thead .c-cat,.prod-trow .c-cat{display:none}
   .prod-trow .c-name small .m-cat{display:inline}
+  /* 1.0.29 (products overflow): on phones the six fixed columns +
+     gaps need ~324px but a 360px phone only gives the list ~310px,
+     so the row overflowed ~14px (delete button clipped) and the name
+     column was squeezed to 0 — no product names visible at all. Hide
+     the status column on phones (same pattern as the category above);
+     the state survives in the name line for inactive products only
+     (.m-status, below) — active is the default and needs no label. */
+  .prod-thead .c-status,.prod-trow .c-status{display:none}
+  .prod-trow .c-name small .m-status{display:inline}
   .prod-thead .c-price,.prod-trow .c-price{flex-basis:52px;font-size:11px}
   .prod-thead .c-stock,.prod-trow .c-stock{flex-basis:28px;font-size:12px}
   .prod-thead .c-status,.prod-trow .c-status{flex-basis:78px}
@@ -437,6 +461,12 @@ html.dark .sync-banner{background:#451a03;color:#fcd34d;border-color:#92400e}
   .prod-trow .c-actions .btn{width:44px;height:44px}
   .prod-trow .c-name strong{font-size:12px}
   .prod-trow .c-name small{font-size:10px}
+  /* 1.0.29 (staff row): avatar + info + role select + Suspend + delete
+     cannot fit one 360px line (the long email painted under the
+     controls and the select squeezed to "Ca"). Wrap the actions
+     under the info line on phones, right-aligned. */
+  #staffList .list-row{flex-wrap:wrap}
+  #staffList .staff-actions{flex:1 1 100%;justify-content:flex-end}
 }
 @media(max-width:360px){
   .metric-strip{grid-template-columns:1fr}
