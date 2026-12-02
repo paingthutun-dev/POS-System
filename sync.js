@@ -1127,7 +1127,10 @@ function applyTombstones(tombRows){
 
 /* The pull: tombstones first, then tables in dependency order. Delta
    pulls start each table's cursor at the last sync; a stale device
-   (>90 days, or never synced) does a full pull and rebuilds. Catalog
+   (>90 days, or never synced) does a full pull and rebuilds. A manual
+   "Re-download all data" (opts.dropAbsent) runs the same catalog
+   drop-absent as a stale pull — after a server-side wipe the server is
+   the truth and local rows the wipe removed must not survive. Catalog
    tables are MERGED (upsert). Server-owned tables (orders,
    inventory_movements, refunds, refund_items) are REPLACED on a FULL
    pull and UPSERTED on a delta pull: a delta pull returns only changed
@@ -1207,8 +1210,14 @@ function pullAll(opts){
                          again (last_sync_at is set to 0 below) and
                          re-fetches. */
                       const pullComplete = !res.incomplete && countOk;
-                      const effectiveStale = stale && memberOk && pullComplete;
-                      if(stale && memberOk && !pullComplete){
+                      /* 1.0.33: a manual "Re-download all data" (opts.dropAbsent)
+                         drops absent catalog rows too — after a server-side
+                         wipe the server is the truth and local rows the wipe
+                         removed must not survive. Same guards as stale: the
+                         pull must be complete and the membership active. */
+                      const wantDrop = stale || opts.dropAbsent;
+                      const effectiveStale = wantDrop && memberOk && pullComplete;
+                      if(wantDrop && memberOk && !pullComplete){
                         logSyncEvent({ op: 'pull', table: table }, 'incomplete', 'stale drop-absent skipped: incomplete pull (received ' + res.rows.length + ' of ' + res.total + ')');
                       }
                       const mergeOpts = { stale: effectiveStale, full: full, hasCursor: !!cur };
@@ -1793,8 +1802,9 @@ function initialSync(){
    pull did not return (Stage 6 orders-empty bug) — so a failed flush
    no longer has to skip it. A stale token is refreshed first; if the
    refresh fails the session is dead and the user must sign in again.
-   opts.full runs a full pull instead of a delta (the "Re-download all
-   data" recovery path, redownloadAll below). */
+   opts.full runs a full pull instead of a delta and drops catalog rows
+   absent from the server (the "Re-download all data" recovery path,
+   redownloadAll below). */
 function manualSync(opts){
   opts = opts || {};
   if(manualSyncing) return;
@@ -1823,7 +1833,7 @@ function manualSync(opts){
         return flushOutbox({ pullAfter: false });
       });
     }).then(function(){
-      return pullAll(opts.full ? { full: true } : undefined).then(function(pulled){
+      return pullAll(opts.full ? { full: true, dropAbsent: true } : undefined).then(function(pulled){
         /* 1.0.31: backstop sweep — see initialSync. */
         return sweepStaleUpserts().then(function(){ return pulled; });
       });
@@ -1861,9 +1871,11 @@ function manualSync(opts){
 /* Stage 6 (orders-empty bug): "Re-download all data" (Settings → Cloud
    sync) — the recovery path for a phone whose local mirror is empty or
    stale. Reuses the manualSync flow: flush local changes FIRST, then a
-   FULL pull (pullAll({full:true})). A full pull replaces server-owned
-   tables with full rows (correct) and upserts catalog rows (correct,
-   no drop-absent — `stale` is false on a manual full pull). No need to
+   FULL pull (pullAll({full:true, dropAbsent:true})). A full pull replaces
+   server-owned tables with full rows (correct) and upserts catalog rows,
+   dropping rows absent from the server (the server is the truth after a
+   wipe — the stale drop-absent would not fire on a manual full pull,
+   because `stale` is false while last_sync_at is recent). No need to
    clear stored cursors first: a full pull passes null as startCursor
    and stores the new cursor after the merge. Progress is honest via
    setSyncStatus: Downloading… → Synced • time, or the error state. */

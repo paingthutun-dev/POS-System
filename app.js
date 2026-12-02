@@ -194,7 +194,7 @@ function fmtDateInTz(ts, tz){
 
 /* ================= app version ================= */
 
-const APP_VERSION = '1.0.32'; /* 1.0.32 no demo seed data — fresh shops start empty */ /* shown on the login screen and in Settings → About */
+const APP_VERSION = '1.0.33'; /* 1.0.33 manual Re-download drops absent catalog rows (dropAbsent) — 1.0.32 no demo seed data, fresh shops start empty */ /* shown on the login screen and in Settings → About */
 
 /* Stage 6: tagged one-line log for best-effort catches that used to
    swallow silently (database.js / sync.js / app.js). The work stays
