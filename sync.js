@@ -8,7 +8,7 @@
    - The Stage-4 held-sale outbox (localStorage posHtmlOutbox.v1) is
      adopted by the migration (database.js) and flushed by this worker.
    - wipe_shop_data() is deliberately NOT used by the reset flush: it
-     deletes server orders too, and a restore / demo reset must keep the
+     deletes server orders too, and a restore must keep the
      server's sales history (Stage 4 decision). The reset flush deletes
      only stale client-owned rows, via sync_delete(). */
 'use strict';
@@ -571,12 +571,12 @@ function unblockEntries(){
   }).then(function(){ return updateSyncCounts(); });
 }
 
-/* ================= reset (restore / demo) ================= */
+/* ================= reset (backup restore) ================= */
 /* Flushing a reset entry: purge the shop's tombstones first (otherwise
    the re-pushed ids hit trg_no_resurrect), delete server rows of the
    client-owned tables that are NOT in the restored set, then upsert the
    restored rows. Server-owned tables (orders, movements, stock,
-   refunds) are NEVER touched — a restore / demo reset keeps the
+   refunds) are NEVER touched — a restore keeps the
    server's sales history (Stage 4 decision). */
 function flushResetEntry(entry){
   /* 1.0.23 (D6a): same hole as flushUpsert — sbUpsert resolves empty
@@ -1639,10 +1639,12 @@ function viewConflict(logId){
 /* ================= initial sync / manual sync ================= */
 function maybeRekeyForEmptyCloud(){
   /* A genuinely empty cloud + local data that is not this shop's own
-     synced data (a new shop starting from the demo seed): give every
-     local row a fresh id first, or two shops would INSERT the same demo
-     ids and collide on the primary key. The pending outbox entries are
-     remapped to the new ids with them. */
+     synced data (rows created locally before the first sync): give
+     every local row a fresh id first, or two shops would INSERT the
+     same ids and collide on the primary key. The pending outbox
+     entries are remapped to the new ids with them. 1.0.32: a new shop
+     starts empty, so there is normally nothing to rekey here — the
+     rekey is a backstop for pre-sync local rows only. */
   if(!lastPullEmpty) return Promise.resolve();
   if(loadOwner() && !discardForeignLocalDone) return Promise.resolve();
   const map = rekeyLocalDb();

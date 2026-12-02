@@ -257,7 +257,7 @@ function openCheckout(){
     declares p_idempotency_key uuid — uid('ck-...') text is rejected by
     PostgREST before the function runs (every 1.0.9 online sale failed). */
   const tot = cartTotals();
-  const custOpts = DB.customers.map(function(c){
+  const custOpts = '<option value="">' + esc(t('common.walkIn')) + '</option>' + DB.customers.map(function(c){
     return '<option value="' + c.id + '">' + esc(c.name) + (c.phone ? ' · ' + esc(c.phone) : '') + '</option>';
   }).join('');
   /* Stage 6 (B1): preselect the last payment method; Cash stays the
@@ -370,9 +370,12 @@ function openCheckout(){
    invoice number; the server mints the real number (PREFIX-YEAR-000001)
    and the flush applies it in place (applySaleSummary). The goods
    change hands either way, so the receipt shows immediately, marked
-   Pending until the server confirms. The walk-in customer ('c4') is
-   sent as null — the server fills the name from the order row. The
-   flush is scheduled right away: on a live connection it usually
+   Pending until the server confirms. A sale with no customer (the
+   Walk-in option, value '') is stored locally with customerId null
+   and sent to the server as null — the receipt, Orders list and
+   Reports show the Walk-in label for it (common.walkIn). There is no
+   walk-in customer row any more (1.0.32 removed the demo 'c4' row).
+   The flush is scheduled right away: on a live connection it usually
    confirms within a second. */
 function completeSaleRpc(payMethod, customerId, discount, r){
   recordLastPay(payMethod); /* Stage 6 (B1): preselect it next time */
@@ -385,7 +388,7 @@ function completeSaleRpc(payMethod, customerId, discount, r){
     return { productId: p.id, productName: p.name, sku: p.sku, quantity: l.qty, unitPrice: price, discount: 0, lineTotal: round2(price * l.qty) };
   });
   const order = {
-    id: uid('o'), orderNumber: '', customerId: customerId || 'c4', cashier: cashier, staffId: (mem && mem.staffId) || null,
+    id: uid('o'), orderNumber: '', customerId: customerId || null, cashier: cashier, staffId: (mem && mem.staffId) || null,
     subtotal: tot.subtotal, discount: discount, tax: r.tax, total: r.total,
     paymentMethod: payMethod, amountReceived: r.received, changeAmount: round2(Math.max(0, r.received - r.total)),
     status: 'Pending', refundedTotal: 0, createdAt: Date.now(), items: items
@@ -398,7 +401,7 @@ function completeSaleRpc(payMethod, customerId, discount, r){
       const p = prodById(l.productId);
       return { product_id: p.id, quantity: l.qty, unit_price: effPrice(p) };
     }),
-    p_customer_id: (customerId && customerId !== 'c4' ? customerId : null),
+    p_customer_id: (customerId || null),
     p_order_discount: discount, p_payment_method: payMethod,
     p_amount_received: r.received, p_idempotency_key: key,
     p_expected_total: r.total

@@ -339,7 +339,7 @@ function openCustomerForm(id){
     fieldHtml(t('common.address'), '<input type="text" id="cfAddress" value="' + esc(c ? c.address : '') + '">') +
     fieldHtml(t('common.note'), '<input type="text" id="cfNotes" value="' + esc(c ? c.notes : '') + '">') +
     '<div class="form-actions">' +
-    (c && c.id !== 'c4' && can('customers_delete') ? '<button class="btn danger" type="button" id="cfDelete" style="margin-right:auto">' + esc(t('common.delete')) + '</button>' : '') +
+    (c && can('customers_delete') ? '<button class="btn danger" type="button" id="cfDelete" style="margin-right:auto">' + esc(t('common.delete')) + '</button>' : '') +
     '<button class="btn" type="button" data-close>' + esc(t('common.cancel')) + '</button>' +
     '<button class="btn primary" type="button" id="cfSave">' + esc(t('common.save')) + '</button></div>'
   );

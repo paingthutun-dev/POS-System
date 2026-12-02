@@ -3,71 +3,23 @@
 
 let DB = null;
 
+/* 1.0.32: the empty starting state — NO demo data. Paing's order
+   (2026-12-02): a fresh open, a new shop, or a shop switch starts
+   brand-new and empty; he adds products, staff and customers himself.
+   Every collection is empty; settings are neutral functional defaults
+   only (currency, tax, receipt size, invoice prefix, language).
+   The settings row is deliberately NOT stamped _dirty: the server's
+   app_settings row for a new shop is created by the create_shop() RPC
+   and pulled down by the first sync (sync.js mergeTable), so a dirty
+   stamp here would let a shop-switch reseed overwrite the new shop's
+   real settings with these neutrals. If the server row is ever
+   missing, the first explicit Settings save upserts these values. */
 function seedData(){
-  const products = [
-    {id:'p1', name:'Nova X1 128GB', sku:'PH-NX1-128', barcode:'885001000001', category:'Phones', brand:'Nova', costPrice:12900, sellingPrice:15900, discountPrice:14900, stock:8, minStock:3, unit:'pc', description:'OLED smartphone, 128GB, dual SIM', supplier:'Bangkok Mobile Supply', active:true},
-    {id:'p2', name:'GaN Fast Charger 30W', sku:'CH-GAN-30', barcode:'885001000002', category:'Chargers', brand:'Volt', costPrice:380, sellingPrice:690, discountPrice:null, stock:24, minStock:8, unit:'pc', description:'Compact 30W USB-C fast charger', supplier:'Volt Distribution', active:true},
-    {id:'p3', name:'AirBeat TWS Earbuds', sku:'EP-AB-TWS', barcode:'885001000003', category:'Earphones', brand:'AirBeat', costPrice:720, sellingPrice:1290, discountPrice:1090, stock:6, minStock:5, unit:'pc', description:'Wireless earbuds with charging case', supplier:'Audio Lane', active:true},
-    {id:'p4', name:'PowerGo 10K', sku:'PB-PG-10K', barcode:'885001000004', category:'Power Banks', brand:'PowerGo', costPrice:590, sellingPrice:990, discountPrice:null, stock:4, minStock:5, unit:'pc', description:'10,000mAh fast-charge power bank', supplier:'PowerGo Thailand', active:true},
-    {id:'p5', name:'Braided USB-C Cable 1m', sku:'CB-USBC-1M', barcode:'885001000005', category:'Cables', brand:'Loop', costPrice:95, sellingPrice:249, discountPrice:null, stock:38, minStock:10, unit:'pc', description:'Durable USB-C to USB-C cable', supplier:'Loop Accessories', active:true},
-    {id:'p6', name:'Shield Case — White', sku:'CS-SH-WHT', barcode:'885001000006', category:'Cases', brand:'Shield', costPrice:180, sellingPrice:490, discountPrice:390, stock:12, minStock:5, unit:'pc', description:'Shock-resistant protective phone case', supplier:'Shield Works', active:true},
-    {id:'p7', name:'Clear Glass Protector', sku:'SP-GL-CLR', barcode:'885001000007', category:'Screen Protectors', brand:'ClearGuard', costPrice:80, sellingPrice:290, discountPrice:null, stock:0, minStock:8, unit:'pc', description:'Clear hybrid glass screen protector', supplier:'ClearGuard', active:true},
-    {id:'p8', name:'Fold Phone Stand', sku:'AC-ST-FLD', barcode:'885001000008', category:'Accessories', brand:'DeskMate', costPrice:140, sellingPrice:390, discountPrice:null, stock:17, minStock:5, unit:'pc', description:'Compact folding phone stand', supplier:'DeskMate', active:true}
-  ];
-  const customers = [
-    {id:'c1', name:'Mali K.', phone:'081-234-6789', email:'mali@example.com', address:'Bangkok', notes:'Prefers digital receipt'},
-    {id:'c2', name:'Narin P.', phone:'089-144-2380', email:'narin@example.com', address:'Nonthaburi', notes:''},
-    {id:'c3', name:'Suda T.', phone:'086-552-0103', email:'suda@example.com', address:'Bangkok', notes:'Business customer'},
-    {id:'c4', name:'Walk-in customer', phone:'', email:'', address:'', notes:'Default counter sale'}
-  ];
-  const staff = [
-    {id:'s1', name:'Araya S.', role:'Admin', email:'araya@northstar.demo', active:true},
-    {id:'s2', name:'Kiet W.', role:'Manager', email:'kiet@northstar.demo', active:true},
-    {id:'s3', name:'Mina R.', role:'Cashier', email:'mina@northstar.demo', active:true}
-  ];
-  const orders = [
-    {id:'o1', orderNumber:'NS-2601001', customerId:'c1', cashier:'Mina R.', subtotal:1788, discount:0, tax:125.16, total:1913.16, paymentMethod:'QR Payment', amountReceived:1913.16, changeAmount:0, status:'Completed', refundedTotal:0, createdAt:atDay(0,10,30),
-     items:[{productId:'p2', productName:'GaN Fast Charger 30W', sku:'CH-GAN-30', quantity:1, unitPrice:690, discount:0, lineTotal:690},
-            {productId:'p3', productName:'AirBeat TWS Earbuds', sku:'EP-AB-TWS', quantity:1, unitPrice:1098, discount:0, lineTotal:1098}]},
-    {id:'o2', orderNumber:'NS-2601002', customerId:'c4', cashier:'Mina R.', subtotal:1249, discount:100, tax:80.43, total:1229.43, paymentMethod:'Cash', amountReceived:1500, changeAmount:270.57, status:'Completed', refundedTotal:0, createdAt:atDay(0,11,45),
-     items:[{productId:'p5', productName:'Braided USB-C Cable 1m', sku:'CB-USBC-1M', quantity:2, unitPrice:249, discount:0, lineTotal:498},
-            {productId:'p8', productName:'Fold Phone Stand', sku:'AC-ST-FLD', quantity:1, unitPrice:390, discount:0, lineTotal:390},
-            {productId:'p6', productName:'Shield Case — White', sku:'CS-SH-WHT', quantity:1, unitPrice:361, discount:0, lineTotal:361}]},
-    {id:'o3', orderNumber:'NS-2601003', customerId:'c2', cashier:'Kiet W.', subtotal:15880, discount:500, tax:1076.60, total:16456.60, paymentMethod:'Card', amountReceived:16456.60, changeAmount:0, status:'Completed', refundedTotal:0, createdAt:atDay(1,15,20),
-     items:[{productId:'p1', productName:'Nova X1 128GB', sku:'PH-NX1-128', quantity:1, unitPrice:14900, discount:0, lineTotal:14900},
-            {productId:'p4', productName:'PowerGo 10K', sku:'PB-PG-10K', quantity:1, unitPrice:980, discount:0, lineTotal:980}]},
-    {id:'o4', orderNumber:'NS-2601004', customerId:'c3', cashier:'Mina R.', subtotal:1280, discount:0, tax:89.60, total:1369.60, paymentMethod:'Bank Transfer', amountReceived:1369.60, changeAmount:0, status:'Completed', refundedTotal:0, createdAt:atDay(2,13,10),
-     items:[{productId:'p3', productName:'AirBeat TWS Earbuds', sku:'EP-AB-TWS', quantity:1, unitPrice:1090, discount:100, lineTotal:990},
-            {productId:'p7', productName:'Clear Glass Protector', sku:'SP-GL-CLR', quantity:1, unitPrice:290, discount:0, lineTotal:290}]}
-  ];
-  const expenses = [
-    {id:'e1', name:'Store supplies', category:'Supplies', amount:840, paymentMethod:'Cash', note:'Packaging and receipt rolls', date:atDay(1,9,0)},
-    {id:'e2', name:'Electricity', category:'Electricity', amount:3200, paymentMethod:'Bank Transfer', note:'Monthly utility bill', date:atDay(3,9,0)},
-    {id:'e3', name:'Local delivery', category:'Transportation', amount:460, paymentMethod:'Cash', note:'Same-day stock pickup', date:atDay(0,9,0)},
-    {id:'e4', name:'Social ads', category:'Marketing', amount:1500, paymentMethod:'Card', note:'Weekend campaign', date:atDay(4,9,0)}
-  ];
-  const movements = [
-    {id:'m1', productId:'p1', type:'sale', quantity:-1, previousStock:9, newStock:8, reference:'NS-2601003', note:'Sale completed', createdAt:atDay(1,15,20)},
-    {id:'m2', productId:'p4', type:'sale', quantity:-1, previousStock:5, newStock:4, reference:'NS-2601003', note:'Sale completed', createdAt:atDay(1,15,20)},
-    {id:'m3', productId:'p7', type:'sale', quantity:-1, previousStock:1, newStock:0, reference:'NS-2601004', note:'Sale completed', createdAt:atDay(2,13,10)},
-    {id:'m4', productId:'p5', type:'stock_in', quantity:20, previousStock:18, newStock:38, reference:'STK-26041', note:'Supplier delivery', createdAt:atDay(5,10,0)},
-    {id:'m5', productId:'p3', type:'adjust_in', quantity:1, previousStock:5, newStock:6, reference:'ADJ-26009', note:'Count correction', createdAt:atDay(4,10,0)}
-  ];
-  const db = {
-    settings: { storeName:'Mercury Mobile Accessories', address:'Central Bangkok', phone:'02-555-0188', currency:'THB', lang:'my', taxRate:7, receiptSize:'80mm', invoicePrefix:'' },
-    products: products, customers: customers, staff: staff, orders: orders, expenses: expenses, movements: movements, refunds: [], refundItems: [],
+  return {
+    settings: { storeName:'', address:'', phone:'', currency:'THB', lang:'my', taxRate:7, receiptSize:'80mm', invoicePrefix:'NS' },
+    products: [], customers: [], staff: [], orders: [], expenses: [], movements: [], refunds: [], refundItems: [],
     suppliers: [], purchaseOrders: [], purchaseOrderItems: []
   };
-  /* Never synced: stamp every seed row dirty (base null), exactly like
-     the migration does — otherwise the first pull's stale drop-absent
-     deletes the seed as "not on the server" and the first flush never
-     re-sends it (enqueueDirtyRows only sees _dirty rows). */
-  [products, customers, staff, orders, expenses, movements].forEach(function(rows){
-    rows.forEach(function(r){ r._base_updated_at = null; r._dirty = 1; });
-  });
-  db.settings._base_updated_at = null;
-  db.settings._dirty = 1;
-  return db;
 }
 
 /* Collections added after the first release (suppliers, purchase orders)
@@ -271,7 +223,8 @@ function loadFromIdb(){
       const wantShop = activeShopId || loadLocalShopId();
       const row = settingsRows.find(function(r){ return r.shopId === wantShop; }) || (settingsRows.length === 1 ? settingsRows[0] : null);
       /* Empty stores (fresh install, or a migration that found nothing):
-         null tells init() to fall back to localStorage / the demo seed. */
+         null tells init() to fall back to localStorage / the empty
+         starting state. */
       const hadRows = settingsRows.length > 0 || pairs.some(function(p){ return p[1].length > 0; });
       if(!hadRows) return null;
       if(row){ const s = Object.assign({}, row); delete s.shopId; delete s._base_updated_at; delete s._dirty; db.settings = s; }
@@ -282,7 +235,7 @@ function loadFromIdb(){
 }
 
 /* Persist the whole in-memory DB to the stores (bare save() fallback and
-   the paths that replace the dataset: restore, demo reset, foreign-shop
+   the paths that replace the dataset: restore, foreign-shop
    discard, rekey). Rows already in DB are written as-is. */
 function idbPutAll(db){
   db = db || DB;

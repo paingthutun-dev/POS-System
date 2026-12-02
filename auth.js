@@ -83,16 +83,18 @@ function refreshShopDirectory(){
   return shopDirectoryPromise;
 }
 /* Shared device guard: if this device's local data belongs to a DIFFERENT
-   shop than the one now signed in, discard it and start from the demo seed —
+   shop than the one now signed in, discard it and start from the empty starting state —
    never push another shop's data up as this shop's, and never show it. Same
    shop (or a never-synced device) keeps its local data. */
-/* New shops start from the demo seed, whose row ids (p1, o1, …) are the same
-   on every device. If two shops pushed those ids, the second shop's upsert
-   would overwrite the first shop's rows (same id) before the RLS flip, or
-   fail outright after it. So when this shop's cloud is empty and the local
-   data is not already this shop's own synced data, give every local row a
-   fresh unique id first, remapping the references (order items, movements,
-   order customers) to match. Settings and order numbers are untouched. */
+/* A new shop starts empty (1.0.32 — no demo seed any more), so its local
+   rows can never collide with another shop's ids: every row a user adds
+   carries a fresh unique id. The rekey below is kept for local rows
+   created before the first sync (e.g. a sale rung offline before the
+   first pull): when this shop's cloud is empty and the local data is
+   not already this shop's own synced data, give every local row a
+   fresh unique id first, remapping the references (order items,
+   movements, order customers) to match. Settings and order numbers
+   are untouched. */
 
 function rekeyLocalDb(){
   const map = {};
@@ -131,7 +133,8 @@ function rekeyLocalDb(){
 /* Shared-device guard (Stage 5b): before discarding another shop's
    local data, download a JSON safety copy of its pending outbox (audit
    H-6 — the old code silently destroyed unsynced edits), then replace
-   the local database with the demo seed in memory AND in the stores,
+   the local database with the empty starting state in memory AND in
+   the stores,
    clear the old shop's outbox / tombstones / sync cursors, and update
    the saved owner/shop. Returns a promise of true when data was
    discarded, false when the local data already belonged to this shop. */
@@ -490,10 +493,12 @@ function enterApp(){
      in-memory DB when the saved SHOP does not match this sign-in;
      initialSync's discard still does the full store wipe. Same-shop
      member switches keep the shop's data (it is the same shop) — the
-     old uid half reseeded demo rows on every owner↔cashier switch, and
-     the seed stamp (database.js:62-69) re-dirtied them, so
-     enqueueDirtyRows flushed demo rows to the real shop's server and
-     Pending order rows vanished from the device. */
+     old uid half used to reseed on every owner↔cashier switch, and
+     the pre-1.0.32 seed stamp re-dirtied those rows, so
+     enqueueDirtyRows flushed them to the real shop's server and
+     Pending order rows vanished from the device. 1.0.32: the reseed
+     yields the empty starting state with nothing dirty, so a switch
+     can no longer push anything to the server. */
   const cachedShop = (loadMembership() || {}).shopId;
   const lastShop = loadLocalShopId();
   if(cachedShop && lastShop && cachedShop !== lastShop) DB = seedData();

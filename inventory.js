@@ -372,9 +372,7 @@ function openProductForm(id){
    rows without a SKU are always added as new. Nothing is ever deleted. */
 
 const CSV_TEMPLATE =
-  'name,sku,barcode,category,brand,costPrice,sellingPrice,discountPrice,stock,minStock\n' +
-  'GaN Fast Charger 30W,CH-GAN-30,885001000002,Chargers,Volt,380,690,,24,8\n' +
-  'Braided USB-C Cable 1m,CB-USBC-1M,885001000005,Cables,Loop,95,249,,38,10\n';
+  'name,sku,barcode,category,brand,costPrice,sellingPrice,discountPrice,stock,minStock\n';
 
 const CSV_COLUMNS = ['name','sku','barcode','category','brand','costprice','sellingprice','discountprice','stock','minstock'];
 
