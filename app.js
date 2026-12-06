@@ -194,7 +194,7 @@ function fmtDateInTz(ts, tz){
 
 /* ================= app version ================= */
 
-const APP_VERSION = '1.0.35'; /* 1.0.35 bottom-nav water-drop droplet + dashboard week/year order labels — 1.0.34 water-drop tab bar on all tab groups */ /* shown on the login screen and in Settings → About */
+const APP_VERSION = '1.0.36'; /* 1.0.36 round glowing orb droplet (video look) — 1.0.35 bottom-nav water-drop droplet + dashboard week/year order labels — 1.0.34 water-drop tab bar on all tab groups */ /* shown on the login screen and in Settings → About */
 
 /* Stage 6: tagged one-line log for best-effort catches that used to
    swallow silently (database.js / sync.js / app.js). The work stays
@@ -349,12 +349,21 @@ function landingView(){ return 'pos'; }
    the bottom nav (#bottomNav): it is a grid, not a .drop-tabs pill, but
    positionDropGlider only needs an active button inside a positioned
    container — the fixed nav is one. VISUAL ONLY: the buttons keep their
-   own click logic; this just moves a pill behind whichever button
-   carries .active. The glider is positioned from the active button's
-   box relative to its container (offsetLeft/offsetTop), so it follows
-   across wrapped rows (Reports tabs on a 360px phone).
-   Hidden containers (a view that is not open, the nav on desktop) have
-   no box — those are skipped and re-positioned when the view opens
+   own click logic; this just moves a droplet to whichever button
+   carries .active.
+   1.0.36 — the droplet is a ROUND glowing orb, exactly like the
+   reference video (a circle with a soft glow, NOT a rectangle and NOT
+   a capsule):
+   - bottom nav: a 36px circle centred on the active button's ICON
+     (.ico). The label sits below the orb (gap 10px) and turns purple;
+     only the icon is white, sitting on the purple orb.
+   - text tabs: a 10px circle sliding BENEATH the active tab, centred
+     under the text, 2px above the button's bottom edge. The active
+     text is purple; there is NO background pill/rectangle/capsule.
+   Both keep the ~300ms slide (left/top only — the size never changes,
+   so the orb reads as one ball rolling between tabs). Hidden
+   containers (a view that is not open, the nav on desktop) have no
+   box — those are skipped and re-positioned when the view opens
    (showView) or the window resizes. A freshly created glider is placed
    instantly (there is no previous position to glide from); a tap glides
    it. When no button is active (a More-sheet view), the droplet fades
@@ -374,10 +383,33 @@ function positionDropGlider(container, instant){
   if(!active){ g.style.opacity = '0'; return false; }
   g.style.opacity = '';
   if(instant || fresh) g.style.transition = 'none';
-  g.style.left = active.offsetLeft + 'px';
-  g.style.top = active.offsetTop + 'px';
-  g.style.width = active.offsetWidth + 'px';
-  g.style.height = active.offsetHeight + 'px';
+  if(container.id === 'bottomNav'){
+    /* Orb mode: 36px circle centred on the active icon. offsetLeft of
+       the .ico span is relative to its button (the button is
+       position:relative); the button's offsetLeft is relative to the
+       nav — the same coordinate model the glider uses. */
+    const ico = active.querySelector('.ico');
+    const d = 36;
+    if(ico){
+      const cx = active.offsetLeft + ico.offsetLeft + ico.offsetWidth / 2;
+      const cy = active.offsetTop + ico.offsetTop + ico.offsetHeight / 2;
+      g.style.left = (cx - d / 2) + 'px';
+      g.style.top = (cy - d / 2) + 'px';
+    } else {
+      g.style.left = (active.offsetLeft + active.offsetWidth / 2 - d / 2) + 'px';
+      g.style.top = (active.offsetTop + active.offsetHeight / 2 - d / 2) + 'px';
+    }
+    g.style.width = d + 'px';
+    g.style.height = d + 'px';
+  } else {
+    /* Dot mode: 10px circle centred under the active tab, 2px above
+       the button's bottom edge — below the text, inside the pill. */
+    const d = 10;
+    g.style.left = (active.offsetLeft + active.offsetWidth / 2 - d / 2) + 'px';
+    g.style.top = (active.offsetTop + active.offsetHeight - d - 2) + 'px';
+    g.style.width = d + 'px';
+    g.style.height = d + 'px';
+  }
   if(instant || fresh){ void g.offsetWidth; g.style.transition = ''; }
   return true;
 }

@@ -29,7 +29,8 @@ html.dark .badge.blue{background:#122a36;color:var(--blue)}
 html.dark .avatar{background:#2d2342;color:#c4b5fd}
 html.dark .prod-thumb{background:#2d2342;color:#c4b5fd}
 html.dark .product-photo{background:#2d2342}
-html.dark .bottom-nav button.active{background:transparent;color:#fff}
+html.dark .bottom-nav button.active{background:transparent;color:var(--accent-strong)}
+html.dark .bottom-nav button.active .ico{color:#fff}
 html.dark .success-mark{background:#123524;color:#4ade80}
 html.dark .btn.primary:hover{background:#5b21b6;color:#fff}
 /* Stage 6 (D4): danger TEXT stays #ff7a66 in dark (6.51:1), but danger
@@ -72,8 +73,12 @@ small{color:var(--dim)}
    buttons go transparent so the droplet shows through. */
 .drop-tabs{position:relative;padding:4px;background:var(--surface-2);border:1px solid var(--border);border-radius:12px}
 .drop-tabs .btn{position:relative;z-index:1;background:transparent;border-color:transparent;box-shadow:none}
-.drop-tabs .btn.active{background:transparent;border-color:transparent;box-shadow:none;color:#fff}
-.drop-tab-glider{position:absolute;z-index:0;left:0;top:0;width:0;height:0;background:var(--grad);border-radius:10px;
+.drop-tabs .btn.active{background:transparent;border-color:transparent;box-shadow:none;color:var(--accent)}
+/* 1.0.36: the droplet is a ROUND glowing orb (the video's water drop) —
+   a small circle sliding beneath the active text tab, NOT a pill behind
+   it. The active text is purple on the pill container; the orb itself
+   is the only purple shape. border-radius 50% makes any size a circle. */
+.drop-tab-glider{position:absolute;z-index:0;left:0;top:0;width:0;height:0;background:var(--grad);border-radius:50%;
   box-shadow:0 4px 14px rgba(109,40,217,.35),0 0 0 1px rgba(124,58,237,.15);pointer-events:none;
   transition:left .3s cubic-bezier(.3,1.25,.4,1),top .3s cubic-bezier(.3,1.25,.4,1),width .3s cubic-bezier(.3,1.25,.4,1),height .3s cubic-bezier(.3,1.25,.4,1),opacity .2s ease}
 html.dark .drop-tab-glider{box-shadow:0 4px 16px rgba(139,92,246,.5),0 0 0 1px rgba(139,92,246,.25)}
@@ -398,11 +403,15 @@ html.dark .sync-banner{background:#451a03;color:#fcd34d;border-color:#92400e}
   .page{padding:20px 14px calc(20px + var(--bottom-nav-h) + 70px)}
   .page-head h1{font-size:25px}
   .bottom-nav{position:fixed;z-index:50;left:0;right:0;bottom:0;height:calc(var(--bottom-nav-h) + env(safe-area-inset-bottom));padding:5px 4px env(safe-area-inset-bottom);display:grid;grid-template-columns:repeat(5,1fr);background:var(--surface);border-top:1px solid var(--border)}
-  .bottom-nav button{border:0;background:transparent;min-height:54px;padding:3px 2px;display:flex;flex-direction:column;gap:2px;border-radius:7px;color:var(--dim);font-size:10px;font-weight:700;align-items:center;justify-content:center;position:relative;z-index:1}
-  .bottom-nav button.active{color:#fff;background:transparent}
-  /* 1.0.35: the droplet is absolutely positioned, so it never becomes a
-     grid cell; it hugs the active button (7px radius, like the button). */
-  .bottom-nav .drop-tab-glider{border-radius:7px}
+  .bottom-nav button{border:0;background:transparent;min-height:54px;padding:3px 2px;display:flex;flex-direction:column;gap:10px;border-radius:7px;color:var(--dim);font-size:10px;font-weight:700;align-items:center;justify-content:center;position:relative;z-index:1}
+  /* 1.0.36: the orb is a 36px circle around the icon (gap 10px puts the
+     label 19px below the icon centre — 1px clear of the orb's 18px
+     radius). The label is purple when active; only the icon is white,
+     sitting on the purple orb. line-height 1.4 keeps the 2-line
+     Myanmar Orders label inside the 80px nav. */
+  .bottom-nav button span:last-child{line-height:1.4}
+  .bottom-nav button.active{color:var(--accent);background:transparent}
+  .bottom-nav button.active .ico{color:#fff}
   .bottom-nav button .ico{font-size:18px;line-height:1}
   .more-sheet{position:fixed;z-index:49;left:8px;right:8px;bottom:calc(var(--bottom-nav-h) + 3px + env(safe-area-inset-bottom));background:var(--surface);border:1px solid var(--border);border-radius:14px;box-shadow:0 -12px 40px rgba(0,0,0,.16);padding:10px;display:block}
   .more-sheet .lang-toggle{margin:4px 0 8px;max-width:none}
