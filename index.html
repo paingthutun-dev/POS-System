@@ -199,7 +199,7 @@
       <div class="metric"><span data-t="inventory.stockValue">Stock value</span><strong id="invValue">—</strong><small data-t="inventory.atCost">At cost</small></div>
       <div class="metric"><span data-t="inventory.needsAttention">Needs attention</span><strong id="invLow">—</strong></div>
     </div>
-    <div class="inv-tabs" role="tablist" style="display:flex;gap:6px;margin-bottom:14px">
+    <div class="inv-tabs drop-tabs" role="tablist" style="display:flex;gap:6px;margin-bottom:14px">
       <button type="button" data-invtab="stock" class="btn active" role="tab" data-t="inventory.levels">Stock levels</button>
       <button type="button" data-invtab="suppliers" class="btn" role="tab" data-t="inventory.suppliers">Suppliers</button>
       <button type="button" data-invtab="pos" class="btn" role="tab" data-t="inventory.purchaseOrders">Purchase Orders</button>
@@ -257,7 +257,7 @@
       <div class="head-actions"><input type="month" id="exportMonth" style="width:auto;min-width:165px" aria-label="Month"><button class="btn" type="button" id="exportExcelBtn">📊 <span data-t="orders.exportExcel">Export Excel</span></button></div>
     </div>
     <div id="pendingApprovals"></div>
-    <div class="order-tabs" role="tablist" style="display:flex;gap:6px;margin-bottom:14px">
+    <div class="order-tabs drop-tabs" role="tablist" style="display:flex;gap:6px;margin-bottom:14px">
       <button type="button" data-ordertab="orders" class="btn active" role="tab" data-t="orders.title">Orders</button>
       <button type="button" data-ordertab="refunds" class="btn" role="tab" data-t="refunds.title">Refunds</button>
     </div>
@@ -309,7 +309,7 @@
         <button class="btn hidden" type="button" id="reportPrintBtn">🖨 <span data-t="reports.print">Print</span></button>
       </div>
     </div>
-    <div class="order-tabs" role="tablist" id="reportTabs" style="display:flex;gap:6px;margin-bottom:14px;flex-wrap:wrap"></div>
+    <div class="order-tabs drop-tabs" role="tablist" id="reportTabs" style="display:flex;gap:6px;margin-bottom:14px;flex-wrap:wrap"></div>
     <div class="panel" id="reportFilterPanel">
       <div class="row wrap" style="gap:10px;align-items:flex-end">
         <div class="field" id="repFromWrap" style="margin:0"><span data-t="reports.from">From</span><input type="date" id="repFrom"></div>

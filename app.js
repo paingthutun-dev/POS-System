@@ -194,7 +194,7 @@ function fmtDateInTz(ts, tz){
 
 /* ================= app version ================= */
 
-const APP_VERSION = '1.0.33'; /* 1.0.33 manual Re-download drops absent catalog rows (dropAbsent) — 1.0.32 no demo seed data, fresh shops start empty */ /* shown on the login screen and in Settings → About */
+const APP_VERSION = '1.0.34'; /* 1.0.34 water-drop tab bar on all tab groups (Inventory / Orders / Reports) — 1.0.33 manual Re-download drops absent catalog rows (dropAbsent) */ /* shown on the login screen and in Settings → About */
 
 /* Stage 6: tagged one-line log for best-effort catches that used to
    swallow silently (database.js / sync.js / app.js). The work stays
@@ -344,6 +344,53 @@ const VIEW_PERMS = { dashboard:'reports', pos:'sell', products:'products_read', 
    the shop opens on, and Dashboard stays one tap away on the bottom nav. */
 function landingView(){ return 'pos'; }
 
+/* 1.0.34 water-drop tab bar — one sliding droplet per .drop-tabs group
+   (Inventory / Orders / Reports). VISUAL ONLY: the tab buttons keep
+   their own click logic; this just moves a pill behind whichever
+   button carries .active. The glider is positioned from the active
+   button's box relative to its container (offsetLeft/offsetTop), so it
+   follows across wrapped rows (Reports tabs on a 360px phone).
+   Hidden containers (a view that is not open) have no box — those are
+   skipped and re-positioned when the view opens (showView) or the
+   window resizes. A freshly created glider is placed instantly (there
+   is no previous position to glide from); a tap glides it. */
+function positionDropGlider(container, instant){
+  if(!container || !container.offsetWidth) return false;
+  let g = container.querySelector(':scope > .drop-tab-glider');
+  let fresh = false;
+  if(!g){
+    g = document.createElement('span');
+    g.className = 'drop-tab-glider';
+    g.setAttribute('aria-hidden', 'true');
+    container.insertBefore(g, container.firstChild);
+    fresh = true;
+  }
+  const active = container.querySelector('.btn.active');
+  if(!active){ g.style.opacity = '0'; return false; }
+  g.style.opacity = '';
+  if(instant || fresh) g.style.transition = 'none';
+  g.style.left = active.offsetLeft + 'px';
+  g.style.top = active.offsetTop + 'px';
+  g.style.width = active.offsetWidth + 'px';
+  g.style.height = active.offsetHeight + 'px';
+  if(instant || fresh){ void g.offsetWidth; g.style.transition = ''; }
+  return true;
+}
+function refreshDropGliders(instant){
+  document.querySelectorAll('.drop-tabs').forEach(function(c){ positionDropGlider(c, instant); });
+}
+function bindDropTabs(){
+  /* Delegated on the container (bubble phase): the button's own click
+     handler has already toggled .active by the time this runs, so the
+     glider glides to the newly active tab. For Reports the click also
+     re-renders the buttons (innerHTML) — the glider is recreated and
+     placed instantly by positionDropGlider (fresh), and renderReports()
+     also re-positions it after every render. */
+  document.querySelectorAll('.drop-tabs').forEach(function(c){
+    c.addEventListener('click', function(){ positionDropGlider(c); });
+  });
+}
+
 function showView(id){
   if(id === 'more'){ document.getElementById('moreSheet').classList.toggle('hidden'); return; }
   if(VIEW_PERMS[id] && !can(VIEW_PERMS[id])){ toast(t('auth.notAllowed')); id = landingView(); }
@@ -363,6 +410,9 @@ function showView(id){
      showed "Suspended." while the server said not suspended. */
   if(id === 'settings' && (can('staff_manage') || can('stock_manage'))) refreshShopDirectory().then(function(){ renderSettingsForm(); });
   window.scrollTo(0, 0);
+  /* 1.0.34: the view just became visible — place each tab droplet under
+     its active tab instantly (no glide on view open). */
+  refreshDropGliders(true);
 }
 
 /* 1.0.24 — Android back button via the History API (the TWA webview is
@@ -510,6 +560,9 @@ function applyLang(){
   setSyncStatus(syncState);
   updateAuthUI();
   applyRoleUI();
+  /* 1.0.34: a language switch changes tab label widths — re-place the
+     droplets under their active tabs. */
+  refreshDropGliders(true);
 }
 
 function setLang(lang){
@@ -635,6 +688,7 @@ function bootApp(){
   if(!authValid(authSession)) document.body.classList.add('logged-out');
   buildNav();
   bindStaticNav();
+  bindDropTabs();
   bindAuthUI();
   applyLang();
   if(recovery){
@@ -663,6 +717,11 @@ function bootApp(){
       if(cols && cols !== lastPosCols){ lastPosCols = cols; renderPos(); }
     }, 200);
   });
+  /* 1.0.34: a resize can move the tab buttons — re-place the droplets
+     instantly (a glide on resize would look wrong). Webfont loading can
+     also change button widths, so re-place once the fonts settle. */
+  window.addEventListener('resize', function(){ refreshDropGliders(true); });
+  if(document.fonts && document.fonts.ready) document.fonts.ready.then(function(){ refreshDropGliders(true); });
   /* 1.0.24 — Android back button. An open overlay closes first (and the
      popped entry is re-pushed so the stack stays in sync — the entry was
      already popped by the press itself). A back press AT home never exits:

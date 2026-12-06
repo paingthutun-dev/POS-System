@@ -864,6 +864,9 @@ function renderReports(){
       renderReports();
     });
   });
+  /* 1.0.34: the tabs were just re-rendered (the glider span was wiped
+     with innerHTML) — re-place the droplet under the active tab. */
+  positionDropGlider(tabsEl, true);
   /* Placeholder tabs: empty state, no picker, no filter bar, no exports. */
   const filterPanel = document.getElementById('reportFilterPanel');
   const content = document.getElementById('reportContent');

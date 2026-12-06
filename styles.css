@@ -62,6 +62,18 @@ small{color:var(--dim)}
 /* Active tab button (Inventory sub-tabs + Orders | Refunds toggle) — the
    same purple as the category/payment active states. */
 .btn.active{background:var(--grad);color:#fff;border-color:transparent;box-shadow:0 4px 12px rgba(109,40,217,.25)}
+/* 1.0.34 water-drop tab bar — a sliding purple droplet behind the active
+   tab in every tab group (Inventory / Orders / Reports). Visual only:
+   the buttons keep their own switching logic; the droplet just glides
+   to whichever button carries .active. The container is a pill; the
+   buttons go transparent so the droplet shows through. */
+.drop-tabs{position:relative;padding:4px;background:var(--surface-2);border:1px solid var(--border);border-radius:12px}
+.drop-tabs .btn{position:relative;z-index:1;background:transparent;border-color:transparent;box-shadow:none}
+.drop-tabs .btn.active{background:transparent;border-color:transparent;box-shadow:none;color:#fff}
+.drop-tab-glider{position:absolute;z-index:0;left:0;top:0;width:0;height:0;background:var(--grad);border-radius:10px;
+  box-shadow:0 4px 14px rgba(109,40,217,.35),0 0 0 1px rgba(124,58,237,.15);pointer-events:none;
+  transition:left .3s cubic-bezier(.3,1.25,.4,1),top .3s cubic-bezier(.3,1.25,.4,1),width .3s cubic-bezier(.3,1.25,.4,1),height .3s cubic-bezier(.3,1.25,.4,1)}
+html.dark .drop-tab-glider{box-shadow:0 4px 16px rgba(139,92,246,.5),0 0 0 1px rgba(139,92,246,.25)}
 .btn.danger{background:var(--danger);color:#fff;border-color:transparent}
 .btn.ghost{border:0;background:transparent;color:var(--accent-strong)}
 .btn.block{width:100%}
@@ -596,4 +608,5 @@ html.dark .saved-flash{animation-name:savedFlashDark}
   .fab-count.bump{animation:none}
   .saved-flash{animation:none}
   .skeleton{animation:none}
+  .drop-tab-glider{transition:none}
 }
