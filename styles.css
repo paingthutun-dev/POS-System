@@ -6,7 +6,10 @@
   --danger:#c43a28;
   --warn:#8a6100; --blue:#267b9b; --radius:14px;
   --shadow:0 14px 34px rgba(76,45,160,.10);
-  --nav-w:232px; --bottom-nav-h:67px;
+  --nav-w:232px; --bottom-nav-h:80px; /* 1.0.35: was 67px — the Myanmar
+    Orders label ("အရောင်းစာရင်း") wraps to 2 lines (73px of content)
+    and its 2nd line clipped 12px below the viewport at 67px; 80px
+    gives every button room. .page padding + cart FAB read this var. */
 }
 /* ---------- dark theme (per-device, Settings → Appearance) ---------- */
 html.dark{
@@ -26,7 +29,7 @@ html.dark .badge.blue{background:#122a36;color:var(--blue)}
 html.dark .avatar{background:#2d2342;color:#c4b5fd}
 html.dark .prod-thumb{background:#2d2342;color:#c4b5fd}
 html.dark .product-photo{background:#2d2342}
-html.dark .bottom-nav button.active{background:#2d2342;color:#c4b5fd}
+html.dark .bottom-nav button.active{background:transparent;color:#fff}
 html.dark .success-mark{background:#123524;color:#4ade80}
 html.dark .btn.primary:hover{background:#5b21b6;color:#fff}
 /* Stage 6 (D4): danger TEXT stays #ff7a66 in dark (6.51:1), but danger
@@ -72,7 +75,7 @@ small{color:var(--dim)}
 .drop-tabs .btn.active{background:transparent;border-color:transparent;box-shadow:none;color:#fff}
 .drop-tab-glider{position:absolute;z-index:0;left:0;top:0;width:0;height:0;background:var(--grad);border-radius:10px;
   box-shadow:0 4px 14px rgba(109,40,217,.35),0 0 0 1px rgba(124,58,237,.15);pointer-events:none;
-  transition:left .3s cubic-bezier(.3,1.25,.4,1),top .3s cubic-bezier(.3,1.25,.4,1),width .3s cubic-bezier(.3,1.25,.4,1),height .3s cubic-bezier(.3,1.25,.4,1)}
+  transition:left .3s cubic-bezier(.3,1.25,.4,1),top .3s cubic-bezier(.3,1.25,.4,1),width .3s cubic-bezier(.3,1.25,.4,1),height .3s cubic-bezier(.3,1.25,.4,1),opacity .2s ease}
 html.dark .drop-tab-glider{box-shadow:0 4px 16px rgba(139,92,246,.5),0 0 0 1px rgba(139,92,246,.25)}
 .btn.danger{background:var(--danger);color:#fff;border-color:transparent}
 .btn.ghost{border:0;background:transparent;color:var(--accent-strong)}
@@ -395,10 +398,13 @@ html.dark .sync-banner{background:#451a03;color:#fcd34d;border-color:#92400e}
   .page{padding:20px 14px calc(20px + var(--bottom-nav-h) + 70px)}
   .page-head h1{font-size:25px}
   .bottom-nav{position:fixed;z-index:50;left:0;right:0;bottom:0;height:calc(var(--bottom-nav-h) + env(safe-area-inset-bottom));padding:5px 4px env(safe-area-inset-bottom);display:grid;grid-template-columns:repeat(5,1fr);background:var(--surface);border-top:1px solid var(--border)}
-  .bottom-nav button{border:0;background:transparent;min-height:54px;padding:3px 2px;display:flex;flex-direction:column;gap:2px;border-radius:7px;color:var(--dim);font-size:10px;font-weight:700;align-items:center;justify-content:center}
-  .bottom-nav button.active{color:#6d28d9;background:#ede9fe}
-  .bottom-nav button .ico{font-size:18px}
-  .more-sheet{position:fixed;z-index:49;left:8px;right:8px;bottom:calc(70px + env(safe-area-inset-bottom));background:var(--surface);border:1px solid var(--border);border-radius:14px;box-shadow:0 -12px 40px rgba(0,0,0,.16);padding:10px;display:block}
+  .bottom-nav button{border:0;background:transparent;min-height:54px;padding:3px 2px;display:flex;flex-direction:column;gap:2px;border-radius:7px;color:var(--dim);font-size:10px;font-weight:700;align-items:center;justify-content:center;position:relative;z-index:1}
+  .bottom-nav button.active{color:#fff;background:transparent}
+  /* 1.0.35: the droplet is absolutely positioned, so it never becomes a
+     grid cell; it hugs the active button (7px radius, like the button). */
+  .bottom-nav .drop-tab-glider{border-radius:7px}
+  .bottom-nav button .ico{font-size:18px;line-height:1}
+  .more-sheet{position:fixed;z-index:49;left:8px;right:8px;bottom:calc(var(--bottom-nav-h) + 3px + env(safe-area-inset-bottom));background:var(--surface);border:1px solid var(--border);border-radius:14px;box-shadow:0 -12px 40px rgba(0,0,0,.16);padding:10px;display:block}
   .more-sheet .lang-toggle{margin:4px 0 8px;max-width:none}
   .more-sheet>button{width:100%;display:flex;gap:12px;text-align:left;border:0;border-bottom:1px solid var(--border);border-radius:0;background:transparent;min-height:48px;align-items:center;font-size:13px;font-weight:650}
   .more-sheet>button:last-child{border-bottom:0}
@@ -435,12 +441,13 @@ html.dark .sync-banner{background:#451a03;color:#fcd34d;border-color:#92400e}
   #view-products .page-head h1{font-size:20px}
   #view-products .page-head p{line-height:1.45}
   #view-products .head-actions .btn{min-height:44px;padding:0 8px;font-size:12px}
-  #view-products .panel{padding:10px}
+  #view-products .panel{padding:10px 10px 0} /* 1.0.35: no bottom pad — the 80px nav ate the
+    one-screen slack (page-2 overflowed 11px); the dots end the card, gap to nav stays 10px */
   #view-products .searchbar{min-height:44px}
   #view-products .searchbar input{min-height:40px}
   #view-products select{min-height:40px;flex:1;min-width:0}
   #view-products .prod-total{margin-top:2px}
-  #productList .pager-dots{margin-top:4px}
+  #productList .pager-dots{margin-top:2px} /* 1.0.35: was 4px — +2px of the 11px page-2 overflow back */
   .prod-thead,.prod-trow{gap:6px}
   .prod-thead{padding:0 4px}
   .prod-thead>span{font-size:10px;padding:6px 0}

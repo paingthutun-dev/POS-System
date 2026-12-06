@@ -415,14 +415,14 @@ function renderDashboardFromReport(d){
   const todaySub = document.getElementById('mTodaySub');
   if(todaySub) todaySub.textContent = t('reports.collected') + ' ' + money(dashNum(d.today_collected)) + ' · ' + t('reports.tax') + ' ' + money(dashNum(d.today_tax));
   setMetric('mWeek', money(dashNum(d.week_net_sales)));
-  setMetric('mWeekOrders', t('dashboard.ordersToday', {count: dashNum(d.week_orders)}));
+  setMetric('mWeekOrders', t('dashboard.ordersWeek', {count: dashNum(d.week_orders)}));
   const weekSub = document.getElementById('mWeekSub');
   if(weekSub) weekSub.textContent = t('reports.collected') + ' ' + money(dashNum(d.week_collected)) + ' · ' + t('reports.tax') + ' ' + money(dashNum(d.week_tax));
   setMetric('mMonth', money(dashNum(d.month_net_sales)));
   setMetric('mMonthOrders', t('dashboard.ordersMonth', {count: dashNum(d.month_orders_completed) + dashNum(d.month_orders_partial) + dashNum(d.month_orders_refunded)}));
   setMetric('mMonthRefunds', money(dashNum(d.month_refunds_total)));
   setMetric('mYear', money(dashNum(d.year_net_sales)));
-  setMetric('mYearOrders', t('dashboard.ordersToday', {count: dashNum(d.year_orders)}));
+  setMetric('mYearOrders', t('dashboard.ordersYear', {count: dashNum(d.year_orders)}));
   const yearSub = document.getElementById('mYearSub');
   if(yearSub) yearSub.textContent = t('reports.collected') + ' ' + money(dashNum(d.year_collected)) + ' · ' + t('reports.tax') + ' ' + money(dashNum(d.year_tax));
   setMetric('mOrders', String(dashNum(d.month_orders_completed) + dashNum(d.month_orders_partial) + dashNum(d.month_orders_refunded)));
