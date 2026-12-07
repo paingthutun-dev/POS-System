@@ -854,7 +854,7 @@ function openSupplierForm(id){
   const s = id ? (DB.suppliers || []).find(function(x){ return x.id === id; }) : null;
   openModal(
     '<header><h2>' + esc(s ? s.name : t('inventory.suppliers')) + '</h2><button class="btn icon-btn" type="button" data-close>✕</button></header>' +
-    fieldHtml(t('products.productName'), '<input type="text" id="supName" value="' + esc(s ? s.name : '') + '">') +
+    fieldHtml(t('inventory.supplierName'), '<input type="text" id="supName" value="' + esc(s ? s.name : '') + '">') +
     '<div class="form-grid">' +
     fieldHtml(t('common.phone'), '<input type="tel" id="supPhone" value="' + esc(s ? s.phone : '') + '">') +
     fieldHtml('Email', '<input type="email" id="supEmail" value="' + esc(s ? s.email : '') + '">') +
@@ -872,7 +872,7 @@ function openSupplierForm(id){
     busyBtn(saveBtn, true, '…');
     clearFieldError('supName');
     const name = document.getElementById('supName').value.trim();
-    if(!name){ markFieldRequired('supName', t('products.productName')); busyBtn(saveBtn, false); document.getElementById('supName').focus(); return; }
+    if(!name){ markFieldRequired('supName', t('inventory.supplierName')); busyBtn(saveBtn, false); document.getElementById('supName').focus(); return; }
     const data = { name: name, phone: document.getElementById('supPhone').value.trim(), email: document.getElementById('supEmail').value.trim(), address: document.getElementById('supAddress').value.trim(), notes: document.getElementById('supNotes').value.trim(), active: true };
     let savedSup = s;
     if(s) Object.assign(s, data);
