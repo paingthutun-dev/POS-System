@@ -40,6 +40,75 @@ html.dark .sale-badge{background:#c43a28}
 html.dark .mobile-cartfab .fab-count{background:#c43a28}
 html.dark .charge-btn:hover{background:#5b21b6;color:#fff}
 html.dark button:focus-visible,html.dark input:focus-visible,html.dark select:focus-visible,html.dark textarea:focus-visible{outline-color:rgba(167,139,250,.55)}
+/* ---------- glass theme (transparent frosted, per-device, Settings → Appearance) ----------
+   1.0.38: a soft lavender gradient scene behind translucent white surfaces
+   with backdrop blur. Purple identity + solid purple primary/charge buttons
+   stay for cashier speed; receipt/print is untouched (black-on-white). */
+html.glass{
+  color-scheme:light;
+  --bg:#ece7fb; --surface:rgba(255,255,255,.55); --surface-2:rgba(255,255,255,.38);
+  --text:#1d1733; --dim:#564e73;
+  --border:rgba(255,255,255,.65);
+  --good-bg:rgba(220,252,231,.78);
+  --shadow:0 14px 34px rgba(76,45,160,.16);
+}
+html.glass body{
+  background:
+    radial-gradient(1000px 600px at 15% -10%, rgba(167,139,250,.45), transparent 60%),
+    radial-gradient(900px 500px at 110% 10%, rgba(244,114,182,.26), transparent 55%),
+    radial-gradient(800px 600px at 50% 115%, rgba(96,165,250,.28), transparent 60%),
+    linear-gradient(160deg,#f3efff,#e9e4fb 55%,#eef2ff);
+  background-attachment:fixed;
+}
+/* frosted surfaces: translucent fill (via the vars above) + backdrop blur */
+html.glass .panel,html.glass .product-card,html.glass .cart-panel,
+html.glass .bottom-nav,html.glass .mobile-top,html.glass .menu-pop,
+html.glass .modal,html.glass .more-sheet,html.glass .searchbar,
+html.glass .metric-strip,html.glass .drop-tabs,html.glass .lang-toggle,
+html.glass .theme-toggle,html.glass .login-shell,html.glass .login-lang-btn,
+html.glass .login-lang-sheet,html.glass .toast,html.glass .scan-notfound,
+html.glass .payment-methods button,html.glass .btn,
+html.glass input,html.glass select,html.glass textarea{
+  -webkit-backdrop-filter:blur(18px) saturate(150%);
+  backdrop-filter:blur(18px) saturate(150%);
+}
+html.glass .panel{box-shadow:var(--shadow)}
+html.glass .metric-strip{background:rgba(255,255,255,.45);box-shadow:var(--shadow)}
+html.glass .metric{background:rgba(255,255,255,.42)}
+/* deep-purple sidebar becomes dark glass so the scene glows through it */
+html.glass .side-nav{
+  background:linear-gradient(180deg,rgba(46,16,101,.84),rgba(30,8,70,.88));
+  border-right:1px solid rgba(255,255,255,.35);
+  -webkit-backdrop-filter:blur(18px) saturate(150%);
+  backdrop-filter:blur(18px) saturate(150%);
+}
+/* components with their own solid fills in the light theme */
+html.glass .product-photo,html.glass .pf-photo-preview{background:rgba(255,255,255,.35)}
+html.glass .avatar,html.glass .prod-trow .prod-thumb{background:rgba(237,233,254,.7)}
+html.glass .badge.warn{background:rgba(253,240,211,.82)}
+html.glass .badge.bad{background:rgba(253,227,223,.82)}
+html.glass .badge.blue{background:rgba(226,240,246,.82)}
+html.glass .rep-picker button.active{background:rgba(237,233,254,.85)}
+html.glass .rep-table th{background:rgba(237,233,254,.7)}
+html.glass .pending-banner,html.glass .sync-banner{background:rgba(254,243,199,.85)}
+html.glass .success-mark{background:rgba(220,252,231,.85)}
+html.glass .toast{background:rgba(42,26,77,.88)}
+html.glass .toast.error{background:rgba(196,58,40,.92)}
+html.glass .login-side{background:linear-gradient(160deg,rgba(124,58,237,.92),rgba(109,40,217,.92) 55%,rgba(76,29,149,.95))}
+html.glass .login-card{background:transparent}
+html.glass .lang-toggle button.active,html.glass .theme-toggle button.active{background:rgba(255,255,255,.88)}
+html.glass .pager-dots .dot{background:rgba(109,40,217,.28)}
+html.glass .pager-dots .dot.on{background:var(--accent)}
+html.glass .bottom-nav{box-shadow:0 -8px 28px rgba(76,45,160,.14)}
+html.glass .mobile-top{box-shadow:0 6px 20px rgba(76,45,160,.10)}
+@media(max-width:767px){
+  html.glass .pos-toolbar{background:rgba(255,255,255,.5);
+    -webkit-backdrop-filter:blur(18px) saturate(150%);
+    backdrop-filter:blur(18px) saturate(150%)}
+  html.glass .receipt-actions{background:rgba(255,255,255,.6);
+    -webkit-backdrop-filter:blur(18px) saturate(150%);
+    backdrop-filter:blur(18px) saturate(150%)}
+}
 *{box-sizing:border-box}
 html,body{margin:0;padding:0}
 body{background:var(--bg);color:var(--text);min-width:320px;
@@ -229,6 +298,7 @@ html.dark .drop-tab-glider{box-shadow:0 4px 16px rgba(139,92,246,.5),0 0 0 1px r
 .menu-pop>button{width:100%;display:flex;gap:10px;align-items:center;border:0;background:transparent;text-align:left;padding:10px 8px;border-radius:8px;font-size:13px;font-weight:650}
 .menu-pop>button:hover{background:var(--surface-2)}
 .lang-toggle,.theme-toggle{display:grid;grid-template-columns:1fr 1fr;gap:3px;padding:3px;border:1px solid var(--border);border-radius:9px;background:var(--surface-2);width:100%;max-width:220px}
+.theme-toggle{grid-template-columns:repeat(3,1fr);max-width:320px} /* 1.0.38: Light / Dark / Glass */
 .lang-toggle button,.theme-toggle button{min-height:38px;border:0;border-radius:6px;padding:0 8px;background:transparent;color:var(--dim);font-size:12px;font-weight:700}
 .lang-toggle button.active,.theme-toggle button.active{background:var(--surface);color:var(--text);box-shadow:0 1px 4px rgba(0,0,0,.08)}
 .category-row{display:flex;flex-wrap:wrap;gap:7px;padding:13px 0 15px}

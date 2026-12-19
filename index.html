@@ -8,7 +8,7 @@
 <link rel="apple-touch-icon" href="icon-192.png">
 <link rel="manifest" href="manifest.json">
 <meta name="theme-color" content="#6d28d9">
-<script>try{if(localStorage.getItem('posHtmlTheme.v1')==='dark')document.documentElement.classList.add('dark');}catch(e){}</script>
+<script>try{var _t=localStorage.getItem('posHtmlTheme.v1');if(_t==='dark'||_t==='glass')document.documentElement.classList.add(_t);}catch(e){}</script>
 <link rel="stylesheet" href="styles.css">
 </head>
 <body>
@@ -398,6 +398,7 @@
         <div class="theme-toggle" id="setThemeToggle">
           <button type="button" data-theme="light">☀️ <span data-t="settings.light">Light</span></button>
           <button type="button" data-theme="dark">🌙 <span data-t="settings.dark">Dark</span></button>
+          <button type="button" data-theme="glass">🫧 <span data-t="settings.glass">Glass</span></button>
         </div>
       </div>
     </div>
